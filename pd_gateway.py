@@ -239,7 +239,8 @@ class Gateway:
     async def http_context(self, app: web.Application) -> AsyncIterator[None]:
         # Reuse the connection pool on both benchmark arms.
         async with aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(limit=1024),
+            # Retire idle upstream sockets before vLLM's default 5-second HTTP keep-alive.
+            connector=aiohttp.TCPConnector(limit=1024, keepalive_timeout=2),
             timeout=aiohttp.ClientTimeout(total=180, sock_read=150),
             trust_env=False,
         ) as self.http:
