@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.gz binary
+*.zip binary
+*.png binary
+# Preserve the byte-identical versions used by the archived kernel experiments.
+kernels/v2_attention.py whitespace=-blank-at-eof
+hadamard/dsv4_hadamard_out.py whitespace=-blank-at-eof

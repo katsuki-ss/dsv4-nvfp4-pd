@@ -1,0 +1,8 @@
+# Tested additions to the pinned Linux x86_64 / CPython 3.12 / CUDA 13 vLLM environment.
+aiofiles==25.1.0 --hash=sha256:abe311e527c862958650f9438e859c1fa7568a141b22abcd015e120e86a85695
+grpcio-observability==1.78.0 --hash=sha256:80ff6e088d8e21eb6d1228ea9193f7d1ab078ee8fc76ce81fd85f0b780f7a090
+lmcache==0.5.7.post1 --hash=sha256:8c05eaacdc7b68f84dc7f15d22ab17eb97da7745be8c0ec18a38b42c5766202e
+nixl==1.5.0 --hash=sha256:1be21929dcf331b7637e4daafd538169c70467b0dfb9445621b4036e4831fb38
+nixl-cu13==1.5.0 --hash=sha256:5d8d2d56439bdc91ed415098c05a74e4f577621104f940269bdcbf5411690d2b
+opentelemetry-exporter-prometheus==0.61b0 --hash=sha256:3013b41f4370143d48d219a2351473761423e5882fa4c213811eaefacba39cb7
+sortedcontainers==2.4.0 --hash=sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0
