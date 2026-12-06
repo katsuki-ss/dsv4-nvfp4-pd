@@ -1,0 +1,143 @@
+{
+  "date": "2026-12-06",
+  "model": "nvidia/DeepSeek-V4-Flash-NVFP4",
+  "model_revision": "e3cd60e7de98e9867116860d522499a728de1cf9",
+  "vllm_revision": "4ba787ec9959e566d3b587a796dff07673324da5",
+  "gpu": "NVIDIA H20-3e",
+  "native_lmcache": {
+    "prefill_replicas": 1,
+    "decode_replicas": 1,
+    "tp": 2,
+    "streaming_cases": [
+      {
+        "case": "short_math",
+        "prompt_tokens": 18,
+        "matched_answer": "15",
+        "http": 200,
+        "received_done": true
+      },
+      {
+        "case": "short_copy",
+        "prompt_tokens": 12,
+        "matched_answer": "COBALT",
+        "http": 200,
+        "received_done": true
+      },
+      {
+        "case": "long",
+        "prompt_tokens": 1298,
+        "matched_answer": "VIOLET-7042",
+        "http": 200,
+        "received_done": true
+      }
+    ],
+    "nixl_decode_received_bytes": [
+      96215040
+    ],
+    "verified_no_new_nixl_failures": true,
+    "receipt_sha256": "97fd7c597a72380857cd6d87e5e190c3fe55395c1ce332f23948f2e172237f27"
+  },
+  "triton_decode_moe_h16_lmcache": {
+    "prefill_replicas": 2,
+    "decode_replicas": 2,
+    "tp": 2,
+    "streaming_cases": [
+      {
+        "case": "short_math",
+        "prompt_tokens": 18,
+        "matched_answer": "15",
+        "http": 200,
+        "received_done": true
+      },
+      {
+        "case": "short_copy",
+        "prompt_tokens": 12,
+        "matched_answer": "COBALT",
+        "http": 200,
+        "received_done": true
+      },
+      {
+        "case": "long",
+        "prompt_tokens": 1298,
+        "matched_answer": "VIOLET-7042",
+        "http": 200,
+        "received_done": true
+      }
+    ],
+    "nixl_decode_received_bytes": [
+      82183680,
+      14031360
+    ],
+    "verified_no_new_nixl_failures": true,
+    "receipt_sha256": "dc76707a26cca2c3cd14f661fc8cf3101b4927bd87badffe35f7ce37bd6a503a"
+  },
+  "kernel_numerical_checks": {
+    "historical_fixtures": {
+      "cases": 6,
+      "passed": true,
+      "max_relative_l2_vs_flashmla": 0.0007186814909800887,
+      "max_relative_l2_vs_fp64": 0.0017769134181469636,
+      "receipt_sha256": "c06e10e518a5a60412aed204880b30e7b7f79c446746a00a3dd372e6b3b11c20"
+    },
+    "public_synthetic_fixtures": {
+      "cases": 6,
+      "passed": true,
+      "max_relative_l2_vs_flashmla": 0.002520332345739007,
+      "max_relative_l2_vs_fp64": 0.0022983196422453568,
+      "receipt_sha256": "ffd7cb48eff93877edfa0dcb77ba43f9f008c4691f6047648b633ec04177fe9e"
+    }
+  },
+  "decode_cuda_graph": {
+    "captured_layer_batch_rank_combinations": 688,
+    "native_fallbacks": 0
+  },
+  "synthetic_retrieval_smoke": {
+    "protocol": "large-h128-retrieval-v1",
+    "manifest_sha256": "8f9a60e1f2c9183f7d0257e8927a5e99b9af7e718400ff9cd598fed5a9335294",
+    "retrieval": 9,
+    "retrieval_correct": 9,
+    "requests_retried": 0,
+    "temperature": 0,
+    "seed": 0,
+    "max_tokens": 32
+  },
+  "sharegpt_functional_replay": {
+    "distinct_requests": 300,
+    "rounds": 2,
+    "completed_to_budget": 600,
+    "rate_req_s": 6,
+    "routing_arm": "combined",
+    "lmcache": true,
+    "hadamard_moe": true,
+    "triton_decode": true,
+    "prompt_tokens_per_round": 159492,
+    "generated_tokens_per_round": 18590,
+    "manifest_sha256": "dbbe6d5aba2fa23afc5958d1f8367604e3a4734ddb306e7cfb156c6177ef56d3",
+    "receipt_sha256": [
+      "81c75b654c626b2617cd0d691679821b93c35ff4096a34afd854c51b12778c66",
+      "d7197eb51c8188351ec2bdfb276429a8eb8a3367cc806b102ca1486f0f73cb61"
+    ],
+    "decode_replicas_receiving_kv": 2,
+    "nixl_failure_delta": 0
+  },
+  "initial_sharegpt_attempt": {
+    "completed": 299,
+    "requests": 300,
+    "failed_index_zero_based": 294,
+    "http": 502,
+    "nixl_transfer_failures": 0,
+    "observed": "Upstream disconnected before a Prefill response; the exact socket cause was not recorded."
+  },
+  "gateway_connection_pool": {
+    "idle_expiry_s": 2,
+    "vllm_default_http_keep_alive_s": 5,
+    "post_retries_added": 0
+  },
+  "clean_clone": {
+    "extra_wheels_installed_from_lock": 7,
+    "compiled_c_dispatchers": 2,
+    "weight_shard_headers_checked": 46,
+    "hadamard_overlay_combinations_checked": 7,
+    "dry_run_and_offline_performance_recompute_passed": true
+  }
+}

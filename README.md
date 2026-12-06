@@ -11,6 +11,8 @@
 
 在同一批 300 条 ShareGPT V3 请求上，以 6 req/s 为每种配置预热一轮、计时两轮。两阶段轮询的达标吞吐为 4.872 req/s；改为最少在途路由、加入 Prefill 前缀感知，再给 Decode 接入 Triton 稀疏注意力后达到 5.285 req/s（+8.5%）。量化实验使用独立的长文检索题。540 道题各测两轮，MoE H16 的准确率从 96.20% 升至 97.13%，四项比较校正后的差值区间跨零。各阶段结果、判定条件及对照组见[性能记录](results/PERFORMANCE.md)和[质量记录](results/QUALITY.md)。
 
+本仓库在 H20-3e 上通过四卡和八卡端到端验收。八卡同时启用共享 CPU LMCache、Triton Decode 与 MoE H16 后，固定的 300 条请求连续回放两轮，600 次均按输出预算完成。首轮迁移测试曾出现一次上游 HTTP 502，随后将网关空闲连接保留时间从 15 秒缩短到 2 秒并整轮复测。上方的性能对照取自历史归档，本次回放用于验证可运行性。[迁移验收记录](results/validation.json)
+
 ## 环境与权重
 
 在 Linux x86_64 上使用固定版本的 vLLM 源码和对应的 CUDA 扩展。已有下述环境时，可直接从第 2 步开始。首次迁移在已有的 vLLM 基础环境上验证。其他机器上从零构建 vLLM 的流程依上游指南执行。
@@ -101,6 +103,6 @@ curl -iN http://127.0.0.1:18780/v1/chat/completions \
 | `hadamard/` | 三处 Hadamard 变换、权重补偿及独立验证工具 |
 | [benchmarks/sharegpt/](benchmarks/sharegpt/README.md) | 重建冻结的 300 条请求，回放七种配置并复算达标吞吐和延迟 |
 | [benchmarks/retrieval/](benchmarks/retrieval/README.md) | 内置 540 道合成长文检索题及 54 道早期题，独立加载模型并做逐题配对分析 |
-| [results/](results/) | 归档性能、量化质量统计与本次迁移的验收记录 |
+| [results/](results/) | 归档性能、量化质量统计与[迁移验收记录](results/validation.json) |
 
 仓库收录源码、合成题集和去敏汇总。模型从 NVIDIA 获取，ShareGPT 原始语料按回放说明另行准备。模型权重、真实会话原文、服务日志、JIT 缓存及编译产物由各运行环境本地保存。只想核对历史性能时，运行 `python3 benchmarks/sharegpt/public_timings.py check` 即可从 4,200 条去敏计时记录重算七种配置的结果，无需 GPU 或 ShareGPT 原文。vLLM 的上游授权文本及适用范围见[第三方说明](third_party/vllm/README.md)。
