@@ -221,6 +221,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Print the exact plan without hardware or process access")
     parser.add_argument("--triton-decode", action="store_true",
                         help="Use the optional project sparse attention kernels on supported Decode shapes")
+    parser.add_argument("--decode-eplb-layout-dir", type=Path,
+                        help="Load fixed expert layouts from decode1.json and decode2.json before serving")
     parser.add_argument("--routing-policy", choices=("least_inflight", "round_robin"), default="least_inflight")
     parser.add_argument("--prefill-prefix-aware", action=argparse.BooleanOptionalAction, default=None,
                         help="Default on for least_inflight and off for round_robin")
@@ -233,6 +235,11 @@ def main():
     if not 1 <= args.port <= 65466:
         parser.error("Invalid gateway port or derived internal port")
     plan = build_plan(args.port, gpus, args.lmcache)
+    frozen = {}
+    if args.decode_eplb_layout_dir:
+        from eplb.frozen_layout import configure_decode, set_frozen_environment
+
+        frozen = configure_decode(plan, args.decode_eplb_layout_dir)
     selected = [name for name, enabled in (("indexer", args.hadamard_indexer), ("moe", args.hadamard_moe),
                                            ("attn-out", args.hadamard_attn_out))
                 if enabled]
@@ -249,7 +256,8 @@ def main():
             for service in plan:
                 if service.name.startswith("decode"):
                     service.argv.extend(["--worker-cls", "sequence_worker.SequenceWorker"])
-        print(json.dumps([{**vars(s), **({"hadamard": selected} if selected and s.gpus else {})}
+        print(json.dumps([{**vars(s), **({"hadamard": selected} if selected and s.gpus else {}),
+                           **({"frozen_experts": frozen[s.name]} if s.name in frozen else {})}
                           for s in plan], indent=2, default=str))
         return
     check_weights()
@@ -259,6 +267,8 @@ def main():
     check_resources(gpus, ports)
     (ROOT / "runs").mkdir(exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=ROOT/"runs"))
+    if frozen:
+        (run / "frozen-experts.json").write_text(json.dumps(frozen, indent=2) + "\n", encoding="utf-8")
     if args.triton_decode:
         from kernels import kernel_stage
         for service in plan:
@@ -286,6 +296,8 @@ def main():
         for service in plan:
             with (run / f"{service.name}.log").open("w") as log:
                 env = child_environment(service, Path(scratch.name), overlay)
+                if service.name in frozen:
+                    set_frozen_environment(env, frozen[service.name])
                 if args.triton_decode and service.name.startswith("decode"):
                     kernel_stage.environment(service, run, env)
                 child = subprocess.Popen(service.argv, cwd=ROOT, env=env,
