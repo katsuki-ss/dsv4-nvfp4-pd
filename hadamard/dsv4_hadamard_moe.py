@@ -63,59 +63,17 @@ def _e2m1_encode(x):
     return mag | ((x < 0).to(tl.int32) << 3)
 
 
-@triton.jit
-def _convert_weights(W, S, GLOBAL_MULTIPLIER, values_per_expert: tl.constexpr,
-                     count: tl.constexpr, TILE: tl.constexpr):
-    lane = tl.arange(0, TILE)
-    start = tl.program_id(0).to(tl.int64) * TILE
-    ix = start + lane
-    packed = tl.load(W + ix // 2, mask=ix < count, other=0).to(tl.int32)
-    code = (packed >> ((lane & 1) * 4)) & 15
-    rotated = _h16(_e2m1_decode(code), lane)
-    group_ix = start // 16 + tl.arange(0, TILE // 16)
-    scale_byte = tl.load(S + group_ix, mask=group_ix < count // 16, other=0)
-    old_scale = scale_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    multiplier = tl.load(GLOBAL_MULTIPLIER + (group_ix * 16) // values_per_expert,
-                         mask=group_ix < count // 16, other=1.0)
-    # Old and new global scales cancel except for this power-of-two ratio.
-    values = tl.reshape(rotated, (TILE // 16, 16)) * (old_scale / multiplier)[:, None]
-    ideal = tl.max(tl.abs(values), axis=1) / 6.0
-    scale = tl.minimum(ideal, 448.0).to(tl.float8e4nv)
-    scale32 = scale.to(tl.float32)
-    normalized = values / tl.where(scale32 > 0, scale32, 1.0)[:, None]
-    codes = tl.reshape(_e2m1_encode(normalized), (TILE // 2, 2))
-    lo, hi = tl.split(codes)
-    byte_ix = start // 2 + tl.arange(0, TILE // 2)
-    tl.store(W + byte_ix, lo | (hi << 4), mask=byte_ix < count // 2)
-    tl.store(S + group_ix, scale.to(tl.uint8, bitcast=True), mask=group_ix < count // 16)
+_mx_h16_activation = quantize_down_activation
 
 
-@torch.no_grad()
-def rotate_weight_projection(weight, block_scale, global_scale):
-    """Rotate input columns and requantize in bounded scratch space before Marlin repacks."""
-    if weight.ndim != 3 or weight.dtype != torch.uint8 or not weight.is_cuda:
-        raise ValueError("Expected unpacked-layout NVFP4 expert byte matrices [E, N, K/2] on CUDA")
-    experts, rows, packed_k = weight.shape
-    if (packed_k % 8 or block_scale.shape != (experts, rows, packed_k // 8)
-            or block_scale.dtype != torch.float8_e4m3fn or global_scale.shape[0] != experts
-            or global_scale.dtype != torch.float32 or global_scale.ndim not in (1, 2)
-            or not all(t.is_contiguous() and t.device == weight.device
-                       for t in (weight, block_scale, global_scale))):
-        raise ValueError("Unexpected scale layout for the H16 NVFP4 weight converter")
-    # For nonnegative E4M3 scales the byte encoding is ordered. Absolute row-sum
-    # of normalized H16 is four. Choose room for the rotated peak while keeping
-    # one global multiplier per rank-local expert down-projection.
-    peak_bytes = block_scale.view(torch.uint8).amax(dim=(1, 2)).contiguous()
-    peak = peak_bytes.view(torch.float8_e4m3fn).float()
-    factor = torch.where(peak > 224.0, 4.0, torch.where(peak > 112.0, 2.0, 1.0))
-    count = weight.numel() * 2
-    _convert_weights[(triton.cdiv(count, 256),)](
-        weight, block_scale.view(torch.uint8), factor, rows * packed_k * 2, count, TILE=256,
+def quantize_down_activation(x, *, inplace=False, return_quantized=False):
+    global quantize_down_activation
+    result = _mx_h16_activation(x, inplace=inplace, return_quantized=return_quantized)
+    quantize_down_activation = _mx_h16_activation
+    import logging
+    import os
+    logging.getLogger("vllm.dsv4_hadamard_mx").info(
+        "MXFP4 H16 activation dispatched: pid=%d device=%s shape=%s dtype=%s",
+        os.getpid(), x.device, tuple(x.shape), x.dtype,
     )
-    global_scale.mul_(factor[:, None] if global_scale.ndim == 2 else factor)
-
-
-def rotate_loaded_down_weight(layer):
-    if layer.params_dtype != torch.bfloat16 or layer.quant_config.group_size != 16:
-        raise ValueError("Hadamard expert mode requires ModelOpt NVFP4 group16 and BF16 activations")
-    rotate_weight_projection(layer.w2_weight, layer.w2_weight_scale, layer.w2_weight_scale_2)
+    return result

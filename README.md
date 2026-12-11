@@ -1,6 +1,6 @@
-# DeepSeek-V4-Flash-NVFP4 多副本推理网关
+# DeepSeek-V4-Flash 多副本推理网关（MXFP4）
 
-在单机 8 张 NVIDIA H20-3e 上运行 DeepSeek-V4-Flash-NVFP4。一个异步网关管理 4 个 vLLM 实例，每个实例用双卡张量并行（TP=2）加载模型。一次请求经过一个 Prefill 和一个 Decode。网关选择副本、交接 KV 描述符并流式返回生成结果，KV 数据由 NIXL 在模型实例间传输。
+`main` 默认运行 DeepSeek 官方 MXFP4 权重。单机 8 张 NVIDIA H20-3e 上，异步网关管理 2 个 Prefill 和 2 个 Decode 实例，每实例采用双卡张量并行（TP=2）。网关为每条请求分别选择两个阶段的副本，NIXL 在实例间传输 FP8 KV Cache，网关流式返回生成结果。使用 NVIDIA NVFP4 权重时，请切换到 [`nvfp4` 分支](https://github.com/katsuki-ss/dsv4-nvfp4-pd/tree/nvfp4)。
 
 ```text
                                      ┌─ Prefill 1 (TP=2) ─┐
@@ -9,9 +9,9 @@
                                             ↕ 可选共享 CPU LMCache
 ```
 
-在同一批 300 条 ShareGPT V3 请求上，以 6 req/s 为每种配置预热一轮、计时两轮。两阶段轮询的达标吞吐为 4.872 req/s；改为最少在途路由、加入 Prefill 前缀感知，再给 Decode 接入 Triton 稀疏注意力后达到 5.285 req/s（+8.5%）。量化实验使用独立的长文检索题。540 道题各测两轮，MoE H16 的准确率从 96.20% 升至 97.13%，四项比较校正后的差值区间跨零。各阶段结果、判定条件及对照组见[性能记录](results/PERFORMANCE.md)和[质量记录](results/QUALITY.md)。
+**MXFP4 长文检索。** 固定 540 道合成登记表检索题、并发 1、相同输入与解码参数，在八卡 2P+2D 上分别加载原版 MXFP4 和开启 MoE H16 的配置。完全匹配数为 **520/540 → 521/540**，其中 7 题由错变对、6 题由对变错。首 token 延迟 P95 为 1214.12 → 1236.30 ms。该结果来自每组一次加载，适用于这批长输入、短回答的请求。[四组实测结果](results/FORMAT_LONGQA.md) · [题集与复现说明](benchmarks/retrieval/README.md)
 
-本仓库在 H20-3e 上通过四卡和八卡端到端验收。八卡同时启用共享 CPU LMCache、Triton Decode 与 MoE H16 后，固定的 300 条请求连续回放两轮，600 次均按输出预算完成。首轮迁移测试曾出现一次上游 HTTP 502，随后将网关空闲连接保留时间从 15 秒缩短到 2 秒并整轮复测。上方的性能对照取自历史归档，本次回放用于验证可运行性。[迁移验收记录](results/validation.json)
+**NVFP4 性能归档。** 此前的 ShareGPT 路由与 Triton Decode 优化使用 NVIDIA NVFP4 权重。同一批 300 条请求以 6 req/s 回放，两轮计时，达标吞吐由 4.872 升至 5.285 req/s（+8.5%）。四卡和八卡迁移验收也使用 NVFP4。[历史性能记录](results/PERFORMANCE.md) · [NVFP4 验收记录](results/validation.json)
 
 ## 环境与权重
 
@@ -24,7 +24,7 @@
 | vLLM | `4ba787ec9959e566d3b587a796dff07673324da5`，已编译 CUDA 扩展的源码 checkout |
 | FlashInfer / Transformers | 0.7.2.post1 / 5.20.2 |
 | NIXL / LMCache | 1.5.0（nixl-cu13） / 0.5.7.post1 |
-| 模型 | `nvidia/DeepSeek-V4-Flash-NVFP4@e3cd60e7de98e9867116860d522499a728de1cf9` |
+| 模型 | `deepseek-ai/DeepSeek-V4-Flash@6976c7ff1b30a1b2cb7805021b8ba4684041f136` |
 
 1. **准备 vLLM 基础环境。** 以下命令从本仓库根目录执行，将 vLLM 放在本仓库的同级目录。已有该版本的 checkout 和可用虚拟环境时，直接设置下文的变量。新安装须准备 CUDA 13 工具链及上游要求的编译器，再按固定提交的说明安装与 CUDA 配套的 vLLM 和 Torch。[上游安装说明](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/docs/getting_started/installation/gpu.cuda.inc.md)
 
@@ -47,39 +47,39 @@ uv pip install --python "$DSV4_PYTHON" --target "$DSV4_EXTRA_SITE" --no-deps \
   --only-binary :all: --require-hashes -r requirements-extra.lock
 ```
 
-3. **准备官方权重。** 启动器默认查找 `../models/DeepSeek-V4-Flash-NVFP4`。也可将 `DSV4_NVFP4_WEIGHTS` 指向已有完整 checkpoint。46 个权重分片共约 168.3 GB，另需 tokenizer 和配置文件。下面的摘要校验命令读取所有分片，适用于首次下载或迁移后。
+3. **准备官方权重。** 启动器默认查找 `../models/DeepSeek-V4-Flash`。已有完整 checkpoint 时，将 `DSV4_MXFP4_WEIGHTS` 指向该目录即可。首次下载按下方命令固定版本。46 个权重分片共约 159.6 GB，另需 tokenizer 和配置文件。摘要校验命令会读取全部分片。
 
 ```bash
-export DSV4_NVFP4_WEIGHTS="${DSV4_NVFP4_WEIGHTS:-$PWD/../models/DeepSeek-V4-Flash-NVFP4}"
-"$(dirname "$DSV4_PYTHON")/hf" download nvidia/DeepSeek-V4-Flash-NVFP4 \
-  --revision e3cd60e7de98e9867116860d522499a728de1cf9 --local-dir "$DSV4_NVFP4_WEIGHTS"
+export DSV4_MXFP4_WEIGHTS="${DSV4_MXFP4_WEIGHTS:-$PWD/../models/DeepSeek-V4-Flash}"
+"$(dirname "$DSV4_PYTHON")/hf" download deepseek-ai/DeepSeek-V4-Flash \
+  --revision 6976c7ff1b30a1b2cb7805021b8ba4684041f136 --local-dir "$DSV4_MXFP4_WEIGHTS"
 digest_file="$PWD/tools/weights.sha256"
-(cd "$DSV4_NVFP4_WEIGHTS" && sha256sum --check "$digest_file")
+(cd "$DSV4_MXFP4_WEIGHTS" && sha256sum --check "$digest_file")
 ```
 
 ## 运行推理
 
-在仓库根目录执行。第一行只展示进程和参数；第二行启动原项目的八卡配置。服务在前台运行，默认网关端口为 18780，仅监听本机。第一次使用新仓库会生成项目独立的 JIT 缓存，需等待各副本依次就绪。
+在仓库根目录执行。第一行展示进程和启动参数，第二行启动八卡 MXFP4 服务。服务在前台运行，默认网关端口为 18780，仅监听本机。第一次使用新仓库会生成项目独立的 JIT 缓存，需等待各副本依次就绪。
 
 ```bash
-"$DSV4_PYTHON" launch.py --lmcache --dry-run
-"$DSV4_PYTHON" launch.py --lmcache
+"$DSV4_PYTHON" launch.py --dry-run
+"$DSV4_PYTHON" launch.py
 ```
 
 只有四张空闲卡时可运行 `"$DSV4_PYTHON" launch.py --smoke --gpus 0,1,2,3 --lmcache`，启动 1P+1D。按实际分配替换物理卡号，可用 `--port` 调整整套端口。每次启动会检查占用并写入独立的 `runs/` 子目录。Ctrl+C 停止本次服务。
 
-看到 `Serving deepseek-v4-flash-nvfp4` 后在另一终端执行。八卡验收会发两条短问答和一条长文检索，验证真实 SSE 回答、路由覆盖和两套 Decode 的 NIXL 接收量。四卡将 `--expect-pairs` 改为 `1`。另有独立入口 `python3 accept_release.py runs/accept-01`，自动选择 4 或 8 张空闲 GPU，启动、验证并释放服务。
+看到 `Serving deepseek-v4-flash-mxfp4` 后在另一终端执行。八卡验收会发两条短问答和一条长文检索，验证真实 SSE 回答、路由覆盖和两套 Decode 的 NIXL 接收量。四卡将 `--expect-pairs` 改为 `1`。另有独立入口 `python3 accept_release.py runs/accept-01`，自动选择 4 或 8 张空闲 GPU，启动、验证并释放服务。
 
 ```bash
 python3 verify.py --expect-pairs 2
 curl -iN http://127.0.0.1:18780/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4-flash-nvfp4","messages":[{"role":"user","content":"What is 8 + 7?"}],"max_tokens":32,"temperature":0,"stream":true}'
+  -d '{"model":"deepseek-v4-flash-mxfp4","messages":[{"role":"user","content":"What is 8 + 7?"}],"max_tokens":32,"temperature":0,"stream":true}'
 ```
 
 ## 路由、内核与量化开关
 
-默认启用原生前缀缓存、Chunked Prefill、Prefill 前缀感知与长输入并发控制。Decode 按在途请求数选副本，启用纯 Decode CUDA Graph。H20 的路由专家使用 Marlin W4A16，即 NVFP4 权重和 BF16 激活。KV Cache 另设为 FP8。
+默认启用原生前缀缓存、Chunked Prefill、Prefill 前缀感知与长输入并发控制。Decode 按在途请求数选副本，启用纯 Decode CUDA Graph。H20 的路由专家使用 Marlin W4A16，MXFP4 权重每 32 个值共享一个 E8M0 缩放因子，激活为 BF16。KV Cache 另设为 FP8。
 
 | 要运行的配置 | 启动参数或操作 |
 | --- | --- |
@@ -103,6 +103,6 @@ curl -iN http://127.0.0.1:18780/v1/chat/completions \
 | `hadamard/` | 三处 Hadamard 变换、权重补偿及独立验证工具 |
 | [benchmarks/sharegpt/](benchmarks/sharegpt/README.md) | 重建冻结的 300 条请求，回放七种配置并复算达标吞吐和延迟 |
 | [benchmarks/retrieval/](benchmarks/retrieval/README.md) | 内置 540 道合成长文检索题及 54 道早期题，独立加载模型并做逐题配对分析 |
-| [results/](results/) | 归档性能、量化质量统计与[迁移验收记录](results/validation.json) |
+| [results/](results/) | 按模型标注的实验结果，含 [NVFP4 迁移验收记录](results/validation.json) |
 
-仓库收录源码、合成题集和去敏汇总。模型从 NVIDIA 获取，ShareGPT 原始语料按回放说明另行准备。模型权重、真实会话原文、服务日志、JIT 缓存及编译产物由各运行环境本地保存。只想核对历史性能时，运行 `python3 benchmarks/sharegpt/public_timings.py check` 即可从 4,200 条去敏计时记录重算七种配置的结果，无需 GPU 或 ShareGPT 原文。vLLM 的上游授权文本及适用范围见[第三方说明](third_party/vllm/README.md)。
+仓库收录源码、合成题集和去敏汇总。MXFP4 权重由 DeepSeek 发布，ShareGPT 原始语料按回放说明另行准备。模型权重、真实会话原文、服务日志、JIT 缓存及编译产物由各运行环境本地保存。运行 `python3 benchmarks/sharegpt/public_timings.py check` 可从 4,200 条去敏计时记录重算 NVFP4 七种配置的历史结果，无需 GPU 或 ShareGPT 原文。vLLM 的上游授权文本及适用范围见[第三方说明](third_party/vllm/README.md)。

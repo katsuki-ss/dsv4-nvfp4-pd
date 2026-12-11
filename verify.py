@@ -1,4 +1,4 @@
-"""Verify real streaming inference through an already-running NVFP4 P/D gateway."""
+"""Verify real streaming inference through an already-running MXFP4 P/D gateway."""
 
 import argparse
 from datetime import datetime, timezone
@@ -10,7 +10,8 @@ from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 from uuid import uuid4
 
-MODEL = "deepseek-v4-flash-nvfp4"
+from launch import MODEL
+
 HTTP = build_opener(ProxyHandler({}))
 NIXL_BYTES = "vllm:nixl_bytes_transferred_sum"
 NIXL_FAILURES = ("vllm:nixl_num_failed_transfers_total", "vllm:nixl_num_failed_notifications_total")
@@ -94,7 +95,7 @@ def verify(base, report, expected_pairs):
     require(expected_pairs is None or len(p) == expected_pairs, "Unexpected number of P/D pairs")
     require({int(k) for k, v in health["workers"].items() if v} == p | d, "Worker health mismatch")
     report["models"] = get_json(base, "/v1/models")
-    require(MODEL in {m["id"] for m in report["models"]["data"]}, "NVFP4 model alias missing")
+    require(MODEL in {m["id"] for m in report["models"]["data"]}, f"Missing model alias {MODEL}")
     before = report["nixl_before"] = decode_counters(d)
 
     lines = [f"Entry {i:03}: the blue cabinet was checked and the spare parts were counted."
@@ -105,7 +106,7 @@ def verify(base, report, expected_pairs):
              ("long", "\n".join(lines) + "\nWhat approval code appears in Entry 034? Reply with just the code.",
               r"\bVIOLET[-\s]7042\b")]
     for case, prompt, expected in cases:
-        item = {"case": case, "id": "nvfp4-" + uuid4().hex, "prompt": prompt, "expected": expected,
+        item = {"case": case, "id": "mxfp4-" + uuid4().hex, "prompt": prompt, "expected": expected,
                 "answer": "", "events": [], "done": False}
         report["requests"].append(item)
         stream(base, item)

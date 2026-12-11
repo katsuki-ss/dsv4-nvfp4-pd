@@ -1,6 +1,6 @@
 # ShareGPT V3 性能回放
 
-从仓库根目录运行以下命令。使用项目的 Python 3.12、vLLM 与 NVFP4 环境，先按根目录 README 设置模型、依赖与可选 Triton 内核。七种配置都使用 8 张 H20-3e，以及 2P+2D、每实例 TP=2。原计时归档及所有配置的结果见 [性能报告](../../results/PERFORMANCE.md)。
+从仓库根目录运行以下命令。使用项目的 Python 3.12、vLLM 与官方 MXFP4 权重，先按根目录 README 设置模型、依赖与可选 Triton 内核。七种配置都使用 8 张 H20-3e，以及 2P+2D、每实例 TP=2。已有七配置计时归档来自 NVIDIA NVFP4 权重。MXFP4 与它使用相同的 tokenizer，冻结清单与评分口径可复用。MXFP4 的 ShareGPT 七配置结果须独立测量。[NVFP4 历史性能报告](../../results/PERFORMANCE.md)。
 
 ## 准备同一份 300 条请求
 
@@ -15,7 +15,7 @@ curl -fL 'https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfilte
   -o "$RUN_DIR/ShareGPT_V3_unfiltered_cleaned_split.json"
 "$PYTHON_BIN" "$BENCH/from_sharegpt.py" \
   --corpus "$RUN_DIR/ShareGPT_V3_unfiltered_cleaned_split.json" \
-  --tokenizer "$DSV4_NVFP4_WEIGHTS/tokenizer.json" \
+  --tokenizer "$DSV4_MXFP4_WEIGHTS/tokenizer.json" \
   --output "$RUN_DIR/manifest.json.gz"
 ```
 
@@ -59,7 +59,7 @@ curl -fL 'https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfilte
   --output "$RUN_DIR/smoke"
 ```
 
-## 无 GPU 核验历史结果
+## 无 GPU 核验 NVFP4 历史结果
 
 仓库附带七种配置、两轮计时的全部 4,200 行请求时长。以下命令只需 Python 标准库，按类别重新计算达标数、Goodput、TTFT P95、TPOT P95 和 E2E P95，并校验 JSON 中的逐轮/合并结果与 Markdown 主表。
 
@@ -94,7 +94,7 @@ python3 benchmarks/sharegpt/public_timings.py check
 ```bash
 "$PYTHON_BIN" "$BENCH/aux_quality.py" prepare \
   --source-manifest "$PRIVATE_INPUTS/manifest.json.gz" \
-  --tokenizer "$DSV4_NVFP4_WEIGHTS/tokenizer.json" --output "$RUN_DIR/quality-manifest.json"
+  --tokenizer "$DSV4_MXFP4_WEIGHTS/tokenizer.json" --output "$RUN_DIR/quality-manifest.json"
 "$PYTHON_BIN" "$BENCH/aux_quality.py" compare \
   --manifest "$RUN_DIR/quality-manifest.json" --baseline "$RUN_DIR/protected/quality" \
   --candidate "$RUN_DIR/shared/quality" --output "$RUN_DIR/quality-contrast.json"

@@ -1,4 +1,4 @@
-"""Run the project-local DeepSeek-V4-Flash-NVFP4 P/D fleet in the foreground."""
+"""Run the project-local DeepSeek-V4-Flash MXFP4 P/D fleet in the foreground."""
 
 import argparse
 from dataclasses import dataclass
@@ -18,8 +18,8 @@ from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parent
 VLLM = Path(os.environ.get("DSV4_VLLM_ROOT", ROOT.parent / "vllm")).expanduser().resolve()
-WEIGHTS = Path(os.environ.get("DSV4_NVFP4_WEIGHTS", ROOT.parent / "models/DeepSeek-V4-Flash-NVFP4")).expanduser().absolute()
-MODEL = "deepseek-v4-flash-nvfp4"
+WEIGHTS = Path(os.environ.get("DSV4_MXFP4_WEIGHTS", ROOT.parent / "models/DeepSeek-V4-Flash")).expanduser().absolute()
+MODEL = "deepseek-v4-flash-mxfp4"
 SITE = Path(os.environ.get("DSV4_EXTRA_SITE", ROOT / "deps/site")).expanduser().resolve()
 _venv_python = VLLM / ".venv/bin/python"
 PYTHON = Path(os.environ.get("DSV4_PYTHON", _venv_python if _venv_python.is_file() else sys.executable)).expanduser().absolute()
@@ -93,10 +93,15 @@ def build_plan(base, gpus, lmcache):
 
 def check_weights():
     config = json.loads((WEIGHTS / "config.json").read_text())
-    if config.get("quantization_config", {}).get("moe_quant_algo") != "NVFP4":
-        raise ValueError(f"Expected NVIDIA MoE NVFP4 quantization in {WEIGHTS}/config.json")
+    quant = config.get("quantization_config", {})
+    if (config.get("model_type") != "deepseek_v4" or config.get("expert_dtype") != "fp4"
+            or quant.get("quant_method") != "fp8" or quant.get("scale_fmt") != "ue8m0"):
+        raise ValueError(f"Expected the official DeepSeek-V4-Flash MXFP4 checkpoint in {WEIGHTS}")
     index = json.loads((WEIGHTS / "model.safetensors.index.json").read_text())
-    for name in sorted(set(index["weight_map"].values())):
+    names = set(index["weight_map"].values())
+    if names != {f"model-{i:05d}-of-00046.safetensors" for i in range(1, 47)}:
+        raise ValueError("Expected all 46 DeepSeek-V4-Flash MXFP4 shards in the weight index")
+    for name in sorted(names):
         path = WEIGHTS / name
         with path.open("rb") as stream:
             size = os.fstat(stream.fileno()).st_size

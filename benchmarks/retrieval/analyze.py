@@ -1,5 +1,6 @@
 """Audit a serial, four-load ABBA retrieval experiment and compare paired exact-match scores."""
 from large_retrieval import ANCHOR_SHA, DATA, HOLDOUT_SHA
+from quality_study import MODEL
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -16,7 +17,6 @@ LENGTHS = (2500, 3000, 3800)
 DEPTHS = (10, 50, 90)
 ORIGINAL_SHA = "ce8085aaf9477a114608c33d47b8f60b8ab1e14bf44d0adff5a5fa9a95bcad1d"
 PROTOCOL = "large-h128-retrieval-v1"
-MODEL = "deepseek-v4-flash-nvfp4"
 BOOT_SEED = 20261205540
 LINE = re.compile(r"^Asset (\S+) \| revision (\d+) \| release code (\d{9})$", re.MULTILINE)
 QUESTION = re.compile(r"For asset (\S+) at revision (\d+), what is the release code\?")

@@ -67,6 +67,6 @@ def main(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--corpus", required=True, type=Path)
-    p.add_argument("--tokenizer", required=True, type=Path, help="tokenizer.json for the recorded NVFP4 model revision")
+    p.add_argument("--tokenizer", required=True, type=Path, help="tokenizer.json matching the frozen ShareGPT tokenizer checksum")
     p.add_argument("--output", required=True, type=Path)
     main(p.parse_args())

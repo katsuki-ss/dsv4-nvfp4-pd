@@ -12,7 +12,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 
-MODEL = "deepseek-v4-flash-nvfp4"
+MODEL = "deepseek-v4-flash-mxfp4"
 HTTP = build_opener(ProxyHandler({}))
 PROTOCOL = "hadamard-tp2-v1"
 # The C4 indexer can retain 512 compressed positions. Below this length it

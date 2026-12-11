@@ -17,7 +17,7 @@ from seq_trace import PROTOCOL, TRACE_SHA
 
 PROJECT = Path(__file__).resolve().parents[2]
 HELPERS = Path(__file__).resolve().parent
-MODEL = "deepseek-v4-flash-nvfp4"
+MODEL = "deepseek-v4-flash-mxfp4"
 
 
 async def extra_metrics(http, ports):

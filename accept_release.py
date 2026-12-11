@@ -28,10 +28,12 @@ def announce(message):
 
 def wait_for_sizes(manifest_path, timeout):
     manifest = json.loads(manifest_path.read_text())
+    if manifest.get("id", "deepseek-ai/DeepSeek-V4-Flash") != "deepseek-ai/DeepSeek-V4-Flash":
+        raise ValueError("Expected Hugging Face metadata for deepseek-ai/DeepSeek-V4-Flash")
     shards = {entry["rfilename"]: entry["size"] for entry in manifest["siblings"]
               if entry["rfilename"].endswith(".safetensors")}
     if len(shards) != 46 or any(not isinstance(size, int) or size <= 0 for size in shards.values()):
-        raise ValueError("Expected official metadata with file sizes for all 46 NVFP4 shards")
+        raise ValueError("Expected official metadata with file sizes for all 46 MXFP4 shards")
     until = time.monotonic() + timeout
     while True:
         present = {p.name: p.stat().st_size for p in WEIGHTS.glob("model-*.safetensors")}

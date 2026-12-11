@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
-MODEL = "deepseek-v4-flash-nvfp4"
+MODEL = "deepseek-v4-flash-mxfp4"
 THRESHOLD = 4 * 513
 HTTP = build_opener(ProxyHandler({}))
 
