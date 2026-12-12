@@ -102,10 +102,12 @@ async def run(args):
                 raise RuntimeError(f"Unexpected model on port {p}")
         async with running_gateway("pd", port=0, prefill_ports=workers[:2], decode_ports=workers[2:],
                                    aggregate_ports=(), model=args.model, routing_policy=policy,
-                                   prefill_prefix_aware=prefix, protect_short_prefill=protect) as url:
+                                   prefill_prefix_aware=prefix, protect_short_prefill=protect,
+                                   selective_lmcache=args.selective_lmcache) as url:
             health = await bench.get_json(http, url + "/health")
             cfg, before = await bench.drain(http, url, workers)
-            if not health["healthy"] or (cfg["routing_policy"], cfg["prefill_prefix_aware"],
+            if not health["healthy"] or cfg["selective_lmcache"] != args.selective_lmcache or (
+                    cfg["routing_policy"], cfg["prefill_prefix_aware"],
                     cfg["protect_short_prefill"]) != (policy, prefix, protect):
                 raise RuntimeError(f"Unexpected routing policy: {cfg}")
             salt = secrets.token_hex(16)
@@ -150,6 +152,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", required=True, type=Path)
     p.add_argument("--arm", choices=("rr", "li", "prefix", "combined"), required=True)
+    p.add_argument("--selective-lmcache", action="store_true")
     p.add_argument("--repeat", choices=(0, 1, 2), type=int, required=True)
     p.add_argument("--base-port", type=int, required=True)
     p.add_argument("--output", type=Path, required=True)

@@ -1,6 +1,34 @@
-# DeepSeek-V4-Flash 多副本推理网关（MXFP4）
+# DeepSeek-V4-Flash 多副本推理网关与性能优化
 
-`main` 默认运行 DeepSeek 官方 MXFP4 权重。单机 8 张 NVIDIA H20-3e 上，异步网关管理 2 个 Prefill 和 2 个 Decode 实例，每实例采用双卡张量并行（TP=2）。网关为每条请求分别选择两个阶段的副本，NIXL 在实例间传输 FP8 KV Cache，网关流式返回生成结果。使用 NVIDIA NVFP4 权重时，请切换到 [`nvfp4` 分支](https://github.com/katsuki-ss/dsv4-nvfp4-pd/tree/nvfp4)。
+在 **8 张 NVIDIA H20-3e** 上部署官方 **DeepSeek-V4-Flash（MXFP4）**。Python 异步网关分别调度 2 个 Prefill 和 2 个 Decode 实例，每实例 2 张 GPU。Prefill 处理输入，通过 NIXL 将 FP8 KV Cache 传给选定的 Decode 实例，网关通过 SSE 流式返回回答。
+
+## 实验结果
+
+**ShareGPT V3 每种负载固定 300 条请求，以 6 req/s 回放。** 同一负载下固定输入、到达时间和输出预算，每组预热一轮，计时两轮。Goodput 是每秒满足延迟目标的请求数，统计时包含末批请求的排空时间。
+
+| 实验与对照 | 实测结果 |
+| --- | --- |
+| **混合负载** · 双阶段轮询 → 前缀感知路由、Triton Decode 和固定专家布局 | 短请求首 token 延迟（TTFT）P95 从 605.53 降至 **516.27 ms（−14.7%）**，Goodput 从 4.606 升至 **4.685 req/s（+1.7%）** |
+| **稀疏注意力** · 固定前缀感知路由和 TP=2，FlashMLA → Triton | 每请求平均输出 token 间隔（TPOT）P95 从 10.109 降至 **9.563 ms（−5.4%）**，Goodput 从 4.467 升至 4.495 req/s |
+| **Decode 专家并行** · 默认 EP=2 → 固定布局，每层增加两个冗余槽位 | Goodput 从 4.457 升至 **4.685 req/s（+5.1%）**，TPOT P95 从 10.302 增至 10.414 ms |
+| **30 个十轮会话** · 仅本地缓存 → 按需查询共享 CPU LMCache | 全部请求 TTFT P95 从 463.20 降至 **310.43 ms（−33.0%）**，Prefill P95 从 401.69 降至 **251.83 ms（−37.3%）** |
+| **同批十轮会话** · 全量查询 → 按需查询 | 两轮共享查询从 600 降至 **29 次（−95.2%）**，输入 token 复用率保持 **66.67%** |
+
+另做了一组[在线专家重排对照](results/MXFP4_EP.md)。保持 EP=2 和冗余槽位数量一致，将权重搬迁移到启动阶段后，600 次请求中超过 250 ms 的出字间隔从 **37 次降至 0 次**。
+
+混合负载中，仅用本地缓存的固定布局组 Goodput 最高。十轮会话中，按需查询的首 token 尾延迟最低，全量查询的 Goodput 最高。各项收益来自表中各自的对照，不能相加。
+
+**量化精度单独验证。** 在 540 道合成登记表检索题上，按资产编号和版本号查找九位发布码。对 MXFP4 路由专家的下投影引入分组 Hadamard 旋转（H16）和配套量化后，完全匹配由 520 题变为 521 题。7 题改对、6 题改错，尚无稳定的精度提升证据。
+
+[八阶段结果与四种缓存负载](results/MXFP4.md) · [专家重排与卡顿分析](results/MXFP4_EP.md) · [MXFP4 / NVFP4 量化对照](results/FORMAT_LONGQA.md) · [复现实验](benchmarks/sharegpt/README.md)
+
+在仓库根目录用 Python 3.9+ 即可从 **10,200 条脱敏计时记录**复算 ShareGPT 结果，无需 GPU、权重或对话原文。
+
+```bash
+python3 benchmarks/sharegpt/verify_mxfp4_results.py
+```
+
+## 请求路径
 
 ```text
                                      ┌─ Prefill 1 (TP=2) ─┐
@@ -9,9 +37,7 @@
                                             ↕ 可选共享 CPU LMCache
 ```
 
-**MXFP4 长文检索。** 固定 540 道合成登记表检索题、并发 1、相同输入与解码参数，在八卡 2P+2D 上分别加载原版 MXFP4 和开启 MoE H16 的配置。完全匹配数为 **520/540 → 521/540**，其中 7 题由错变对、6 题由对变错。首 token 延迟 P95 为 1214.12 → 1236.30 ms。该结果来自每组一次加载，适用于这批长输入、短回答的请求。[四组实测结果](results/FORMAT_LONGQA.md) · [题集与复现说明](benchmarks/retrieval/README.md)
-
-**NVFP4 性能归档。** 此前的 ShareGPT 路由与 Triton Decode 优化使用 NVIDIA NVFP4 权重。同一批 300 条请求以 6 req/s 回放，两轮计时，达标吞吐由 4.872 升至 5.285 req/s（+8.5%）。四卡和八卡迁移验收也使用 NVFP4。[历史性能记录](results/PERFORMANCE.md) · [NVFP4 验收记录](results/validation.json)
+[网关与调度](pd_gateway.py) · [前缀索引](prefix_index.py) · [Triton 内核](kernels/README.md) · [固定专家布局](eplb/frozen_worker.py) · [共享缓存查询](selective_lmcache.py)
 
 ## 环境与权重
 
@@ -88,17 +114,30 @@ curl -iN http://127.0.0.1:18780/v1/chat/completions \
 | Prefill 按排队 token 和可复用前缀选副本 | `--prefill-prefix-aware --no-short-protection` |
 | 在前缀路由上单独启用 Triton Decode | 先运行 `"$DSV4_PYTHON" kernels/build.py`，再用 `--prefill-prefix-aware --no-short-protection --triton-decode` |
 | 两个 Prefill 独立运行时共享 CPU 缓存 | `--lmcache`，与路由选项可组合 |
+| 按需查询共享 CPU 缓存 | `--lmcache --selective-lmcache`，需开启双副本 Prefill 前缀感知 |
 | 在 Decode 使用预先学习的固定专家布局 | `--decode-eplb-layout-dir <目录>`，在启动阶段恢复专家布局 |
 | 只在 MoE 专家下投影前使用 H16 | `--hadamard-moe`。对激活施加 H16 和 FP8 量化/反量化，加载时配对变换、重新量化下投影权重 |
 | 在稀疏索引器或注意力输出投影实验 | `--hadamard-indexer` 对 Q/K 使用 H128，`--hadamard-attn-out` 跨头使用 H8，可独立选择或组合 |
 
 三个 Hadamard 开关默认关闭。实验使用临时的 vLLM 源码覆盖目录，启动时校验对应上游文件的哈希。Triton 内核和 C 派发来自本项目的稀疏注意力实验，对支持的 Decode 形状生效；其他形状使用 vLLM 提供的原生 FlashMLA。精确复现历史时，使用对应实验脚本设置全部参数和负载。
 
-### 固定 Decode 专家布局
+### 选择性查询 CPU LMCache
 
-将离线学习或测试期间导出的布局保存为 `decode1.json` 和 `decode2.json`，四卡验收只需 `decode1.json`。每个文件的 `physical_to_logical_map` 包含 43 行，每行按物理槽位顺序列出专家 ID，覆盖 0–255。每行可用 256 或 258 个槽位。258 个槽位适用于每张 Decode GPU 增加一个冗余槽位的布局。
+默认的 `--lmcache` 仍对每个请求查询共享缓存。增加 `--selective-lmcache` 后，网关根据两个 Prefill 副本已验证的前缀块，估算可复用的最长前缀。Prefill 调度器将估计值与 vLLM 实际命中的本地完整块比较。预计多复用至少一个 256 token 块时发起共享查询，否则直接调度本地计算。两条路径都会继续写入新增的完整块。无法获得可信提示时保留常规查询。
+
+前缀估计只用于决定是否查询。索引过期、网关重启或缓存淘汰都可能降低预测准确性。响应头 `X-LMCache-Prefix-Tokens` 表示预测长度，实际查询数需查看两套 Prefill 的 `vllm:lmcache_mp_lookup_duration_seconds_count` 增量。该策略依赖 LMCache MP 0.5.7.post1 的请求状态机。升级依赖时可先在仓库根目录执行以下 CPU 测试。
 
 ```bash
+CUDA_VISIBLE_DEVICES="" PYTHONPATH="$PWD/deps/site:$PWD/../vllm:$PWD" \
+  "$DSV4_PYTHON" tools/test_selective_lmcache.py
+```
+
+### 固定 Decode 专家布局
+
+仓库的 [eplb/layouts/](eplb/layouts/) 已附实测时的两份 MXFP4 布局。自定义时将离线学习或测试期间导出的布局保存为 `decode1.json` 和 `decode2.json`，四卡验收只需 `decode1.json`。每个文件的 `physical_to_logical_map` 包含 43 行，每行按物理槽位顺序列出专家 ID，覆盖 0–255。每行可用 256 或 258 个槽位。258 个槽位适用于每张 Decode GPU 增加一个冗余槽位的布局。
+
+```bash
+EXPERT_LAYOUT_DIR=eplb/layouts
 "$DSV4_PYTHON" launch.py --decode-eplb-layout-dir "$EXPERT_LAYOUT_DIR" --dry-run
 "$DSV4_PYTHON" launch.py --decode-eplb-layout-dir "$EXPERT_LAYOUT_DIR"
 ```
@@ -113,8 +152,12 @@ curl -iN http://127.0.0.1:18780/v1/chat/completions \
 | `verify.py`、`accept_release.py` | 已运行网关验收、包含启停的完整验收 |
 | [kernels/](kernels/README.md) | Triton 稀疏注意力、C 派发构建、六组数值对照、CUDA Graph 捕获核验 |
 | `hadamard/` | 三处 Hadamard 变换、权重补偿及独立验证工具 |
-| [benchmarks/sharegpt/](benchmarks/sharegpt/README.md) | 重建冻结的 300 条请求，回放七种配置并复算达标吞吐和延迟 |
+| [benchmarks/sharegpt/](benchmarks/sharegpt/README.md) | 重建 300 条混合请求，回放 MXFP4 八个阶段，另附[多轮会话对照](benchmarks/sharegpt/MULTITURN.md) |
 | [benchmarks/retrieval/](benchmarks/retrieval/README.md) | 内置 540 道合成长文检索题及 54 道早期题，独立加载模型并做逐题配对分析 |
 | [results/](results/) | 按模型标注的实验结果，含 [NVFP4 迁移验收记录](results/validation.json) |
 
-仓库收录源码、合成题集和去敏汇总。MXFP4 权重由 DeepSeek 发布，ShareGPT 原始语料按回放说明另行准备。模型权重、真实会话原文、服务日志、JIT 缓存及编译产物由各运行环境本地保存。运行 `python3 benchmarks/sharegpt/public_timings.py check` 可从 4,200 条去敏计时记录重算 NVFP4 七种配置的历史结果，无需 GPU 或 ShareGPT 原文。vLLM 的上游授权文本及适用范围见[第三方说明](third_party/vllm/README.md)。
+权重、ShareGPT 对话原文、可还原对话的 token 序列、服务日志和编译产物均由运行环境本地保存。vLLM 上游授权见[第三方说明](third_party/vllm/README.md)。
+
+### NVFP4 历史实验
+
+`main` 默认使用 DeepSeek 官方 MXFP4。使用 NVIDIA 权重请切换到 [nvfp4 分支](https://github.com/katsuki-ss/dsv4-pd/tree/nvfp4)。[历史七配置实验](results/PERFORMANCE.md)和[迁移验收](results/validation.json)使用 NVFP4，单独归档。运行 `python3 benchmarks/sharegpt/public_timings.py check` 可从 4,200 条计时记录复算历史结果。

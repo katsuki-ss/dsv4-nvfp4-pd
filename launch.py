@@ -39,7 +39,7 @@ class Service:
         self.argv = [str(part) for part in self.argv]
 
 
-def build_plan(base, gpus, lmcache):
+def build_plan(base, gpus, lmcache, *, hybrid_kv=False):
     replicas = len(gpus) // 2
     per_role = replicas // 2
     cache_port, cache_http = base + 10, base + 16
@@ -78,7 +78,7 @@ def build_plan(base, gpus, lmcache):
                 "--compilation-config", json.dumps(dict(mode=0, cudagraph_mode="FULL_DECODE_ONLY",
                     cudagraph_capture_sizes=[1, 2, 3, 4], max_cudagraph_capture_size=4)),
                 "--kv-transfer-config", json.dumps(transfer)]
-        if lmcache:
+        if lmcache or hybrid_kv:
             argv.append("--no-disable-hybrid-kv-cache-manager")
         workers.append(Service(f"{role}{i % per_role + 1}", argv,
                                ",".join(gpus[2*i:2*i+2]), port, "/v1/models", base + 66 + i))
@@ -89,6 +89,24 @@ def build_plan(base, gpus, lmcache):
         "--prefill-prefix-aware", "--short-protection", "--routing-policy", "least_inflight"],
         "", base, "/health"))
     return plan
+
+
+def configure_selective_lmcache(plan):
+    """Change only the Prefill LMCache connector and the gateway's hints."""
+    gateway = plan[-1]
+    prefills = [s for s in plan if s.name.startswith("prefill")]
+    if (plan[0].name != "lmcache" or len(prefills) < 2
+            or "--prefill-prefix-aware" not in gateway.argv):
+        raise ValueError("--selective-lmcache requires --lmcache and two prefix-aware Prefill replicas")
+    for service in prefills:
+        i = service.argv.index("--kv-transfer-config") + 1
+        transfer = json.loads(service.argv[i])
+        (external,) = (c for c in transfer["kv_connector_extra_config"]["connectors"]
+                       if c["kv_connector"] == "LMCacheMPConnector")
+        external.update(kv_connector="SelectiveLMCacheMPConnector",
+                        kv_connector_module_path="selective_lmcache")
+        service.argv[i] = json.dumps(transfer)
+    gateway.argv.append("--selective-lmcache")
 
 
 def check_weights():
@@ -137,6 +155,8 @@ def check_resources(gpus, ports):
 def child_environment(service, tmp_root, hadamard_overlay=None):
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=service.gpus, PYTHONDONTWRITEBYTECODE="1",
                PYTHONPATH=f"{SITE}:{VLLM}", HF_HUB_OFFLINE="1", LMCACHE_TRACK_USAGE="false")
+    if service.name.startswith("prefill") and any("SelectiveLMCacheMPConnector" in s for s in service.argv):
+        env["PYTHONPATH"] = os.pathsep.join((env["PYTHONPATH"], str(ROOT)))
     if hadamard_overlay is not None and service.gpus:
         env["PYTHONPATH"] = os.pathsep.join((str(hadamard_overlay), env["PYTHONPATH"]))
     cuda = Path(env.get("CUDA_HOME") or "/usr/local/cuda")
@@ -212,6 +232,8 @@ def main():
     parser.add_argument("--gpus", help="Ordered physical GPU IDs separated by commas; default: 0 through 7 (0–3 for smoke)")
     parser.add_argument("--port", type=int, default=18780, help="Loopback gateway port; internal ports are relative to it")
     parser.add_argument("--lmcache", action="store_true", help="Share a 4 GB CPU LMCache across Prefill instances")
+    parser.add_argument("--selective-lmcache", action="store_true",
+                        help="Skip LMCache reads when the predicted prefix is covered locally; keep stores")
     parser.add_argument("--hadamard-indexer", action="store_true",
                         help="Rotate sparse-index Q and K before FP8 quantization (H20)")
     parser.add_argument("--hadamard-moe", action="store_true",
@@ -234,7 +256,7 @@ def main():
         parser.error(f"Expected {n} distinct nonnegative GPU indices")
     if not 1 <= args.port <= 65466:
         parser.error("Invalid gateway port or derived internal port")
-    plan = build_plan(args.port, gpus, args.lmcache)
+    plan = build_plan(args.port, gpus, args.lmcache, hybrid_kv=bool(args.decode_eplb_layout_dir))
     frozen = {}
     if args.decode_eplb_layout_dir:
         from eplb.frozen_layout import configure_decode, set_frozen_environment
@@ -251,6 +273,11 @@ def main():
         gateway.argv.remove("--prefill-prefix-aware")
     if not args.short_protection:
         gateway.argv[gateway.argv.index("--short-protection")] = "--no-short-protection"
+    if args.selective_lmcache:
+        try:
+            configure_selective_lmcache(plan)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.dry_run:
         if args.triton_decode:
             for service in plan:

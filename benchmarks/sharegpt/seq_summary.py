@@ -23,10 +23,19 @@ def audited_fleet(folder):
     fleet = read(folder/"fleet.json")
     stage = fleet["stage"]
     flags = fleet["flags"]
-    shared = stage in ("shared", "triton")
-    triton = stage in ("triton", "prefix-triton")
+    selective = stage == "ep-fixed-triton-selective"
+    shared = stage in ("shared", "triton", "ep-fixed-triton-lmcache") or selective
+    fixed = stage in ("ep-fixed-triton", "ep-fixed-triton-lmcache") or selective
+    ep = stage == "ep-triton" or fixed
+    triton = stage in ("triton", "prefix-triton") or ep
     policies = {"rr":"rr","li":"li","prefix":"prefix","protected":"combined",
                 "shared":"combined","triton":"combined","prefix-triton":"prefix"}
+    if ep:
+        policies[stage] = "prefix"
+        require(flags["expert_parallel"] and flags["fixed_eplb"] == flags["eplb"] == fixed
+                and flags["num_redundant_experts"] == (2 if fixed else 0)
+                and flags.get("selective_lookup", False) == selective,
+                f"{folder}: invalid EP or lookup policy")
     require(stage in policies and flags["gateway_policy"] == policies[stage] and
             flags["triton_decode"] == triton and flags["shared_cpu"] == shared
             and flags["native_prefix"] and not flags["hadamard"], f"{folder}: invalid declared fleet")
@@ -34,6 +43,8 @@ def audited_fleet(folder):
     workers = {f"{role}{i}" for role in ("prefill","decode") for i in (1,2)}
     require(set(names) == workers | {"gateway"} | ({"lmcache"} if shared else set()),
             f"{folder}: topology mismatch")
+    require(("--selective-lmcache" in names["gateway"]["argv"]) == selective,
+            f"{folder}: gateway lookup policy differs")
     for name in workers:
         argv = names[name]["argv"]
         def option(key):
@@ -41,6 +52,15 @@ def audited_fleet(folder):
         graph = json.loads(option("--compilation-config"))
         kv = json.loads(option("--kv-transfer-config"))
         has_shared = shared and name.startswith("prefill")
+        decoder = name.startswith("decode")
+        require(("--enable-expert-parallel" in argv) == (decoder and ep)
+                and ("--enable-eplb" in argv) == (decoder and fixed)
+                and ("SelectiveLMCacheMPConnector" in json.dumps(kv)) == (has_shared and selective),
+                f"{folder}/{name}: unexpected expert or lookup configuration")
+        if decoder and fixed:
+            require(option("--worker-extension-cls") == "eplb.frozen_worker.FrozenLayoutWorker"
+                    and json.loads(option("--eplb-config"))["num_redundant_experts"] == 2,
+                    f"{folder}/{name}: wrong layout extension or replica count")
         required = ("--enable-prefix-caching","--no-disable-hybrid-kv-cache-manager")
         require(all(flag in argv for flag in required) and option("--tensor-parallel-size") == "2" and
                 option("--kv-cache-dtype") == "fp8" and option("--block-size") == "256" and
@@ -158,6 +178,8 @@ def audit(path, bank, digest, refs, rep, salts, request_ids, fleet):
             b["drain"]["active"] == 0, f"{label}: rate/arrival/drain/NIXL check failed")
     cfg = b["gateway_config"]
     policy = fleet["flags"]["gateway_policy"]
+    require(cfg.get("selective_lmcache", False) == fleet["flags"].get("selective_lookup", False),
+            f"{label}: live LMCache lookup policy differs from intended stage")
     require((cfg["routing_policy"],cfg["prefill_prefix_aware"],cfg["protect_short_prefill"]) ==
             ("round_robin" if policy=="rr" else "least_inflight",policy in ("prefix","combined"),policy=="combined"),
             f"{label}: live gateway policy differs from intended stage")

@@ -1,6 +1,12 @@
 # ShareGPT V3 性能回放
 
-从仓库根目录运行以下命令。使用项目的 Python 3.12、vLLM 与官方 MXFP4 权重，先按根目录 README 设置模型、依赖与可选 Triton 内核。七种配置都使用 8 张 H20-3e，以及 2P+2D、每实例 TP=2。已有七配置计时归档来自 NVIDIA NVFP4 权重。MXFP4 与它使用相同的 tokenizer，冻结清单与评分口径可复用。MXFP4 的 ShareGPT 七配置结果须独立测量。[NVFP4 历史性能报告](../../results/PERFORMANCE.md)。
+[MXFP4 主实验](../../results/MXFP4.md)使用同一批混合请求逐步比较八个阶段。另有[十轮会话和强制换副本对照](MULTITURN.md)。复算已发布的 10,200 条记录只需 Python 3.9+ 标准库，无需下载语料或模型。
+
+```bash
+python3 benchmarks/sharegpt/verify_mxfp4_results.py
+```
+
+要重新运行推理，请在 Linux 上按[根目录说明](../../README.md)配置 Python 3.12、vLLM 与官方 MXFP4 权重，按[内核说明](../../kernels/README.md)构建 Triton 所需的 C 扩展。以下命令均从仓库根目录执行。八个阶段使用 8 张空闲 H20-3e，2P+2D，每实例两张 GPU。
 
 ## 准备同一份 300 条请求
 
@@ -8,7 +14,7 @@
 
 ```bash
 BENCH=benchmarks/sharegpt
-PYTHON_BIN=python
+PYTHON_BIN="$DSV4_PYTHON"
 RUN_DIR=runs/sharegpt-run
 mkdir -p "$RUN_DIR"
 curl -fL 'https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/192ab2185289094fc556ec8ce5ce1e8e587154ca/ShareGPT_V3_unfiltered_cleaned_split.json' \
@@ -30,7 +36,44 @@ curl -fL 'https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfilte
   --output "$RUN_DIR/manifest.json.gz"
 ```
 
-## 运行七种对照配置
+## 回放 MXFP4 八个阶段
+
+可先用 `python3 tools/test_mxfp4_stages.py` 在 CPU 上核对八组计划与无效参数处理。下方第一条命令只查看⑧的启动计划，无需权重或 GPU。第二条命令会依次启动八组服务，共 24 轮，每组先预热一轮再计时两轮。请使用空闲 GPU 和端口。将 `--mxfp4` 替换为 `--stages ep-fixed-triton ep-fixed-triton-selective` 可只测⑥和⑧。
+
+```bash
+"$PYTHON_BIN" "$BENCH/stage.py" ep-fixed-triton-selective --dry-run
+"$PYTHON_BIN" "$BENCH/campaign.py" --mxfp4 --run-dir "$RUN_DIR/mx" \
+  --manifest "$RUN_DIR/manifest.json.gz" --port 25320 --gpus 0,1,2,3,4,5,6,7
+```
+
+| 阶段 | 参数名 | 相对上一步的改动 |
+| --- | --- | --- |
+| ① | `rr` | 双阶段轮询、TP=2、FlashMLA，仅本地缓存 |
+| ② | `li` | 两阶段各自选择在途请求最少的副本 |
+| ③ | `prefix` | Prefill 结合前缀与排队输入量，Decode 继续最少在途 |
+| ④ | `prefix-triton` | 仅 Decode 开启 Triton 稀疏注意力 |
+| ⑤ | `ep-triton` | 仅 Decode 路由专家启用 EP=2 |
+| ⑥ | `ep-fixed-triton` | 启动时加载固定布局，每层增加两个冗余槽位 |
+| ⑦ | `ep-fixed-triton-lmcache` | 两个 Prefill 共享 CPU LMCache，每个请求都查询 |
+| ⑧ | `ep-fixed-triton-selective` | 增加网关前缀提示，结合实际本地命中决定是否查询 |
+
+全程关闭长输入并发限制和 Hadamard。⑥ 至 ⑧ 读取 [eplb/layouts/](../../eplb/layouts/) 中实测的两份布局，在图捕获前校验两个 rank 的摘要，运行结束检查重排日志。每个阶段目录包含 `fleet.json` 和 `r0`、`r1`、`r2` 三份回放目录，仅合并 `r1` 与 `r2`。复用同一实验目录时可加 `--resume` 跳过已完成的阶段。多轮回放另见 [MULTITURN.md](MULTITURN.md)。
+
+使用同一版本的代码完成八个阶段后，可用以下 Bash 命令核对本次回执并汇总每一组的结果。脚本会核对模型、客户端源码摘要、专家并行、路由、缓存策略、NIXL 传输、输入和输出长度。不同版本的历史回执应分别校验。
+
+```bash
+stages=(rr li prefix prefix-triton ep-triton ep-fixed-triton ep-fixed-triton-lmcache ep-fixed-triton-selective)
+args=()
+for name in "${stages[@]}"; do
+  args+=("$name=$RUN_DIR/mx/$name")
+done
+"$PYTHON_BIN" "$BENCH/seq_summary.py" --manifest "$RUN_DIR/manifest.json.gz" \
+  --output "$RUN_DIR/mx/summary.json" "${args[@]}"
+```
+
+## 历史七配置流程
+
+以下保留早期长输入限流与共享缓存的对照设计。为兼容已有命令，省略 `--mxfp4` 和 `--stages` 时仍选择此流程。它们选择的是回放步骤，权重版本由所在分支和启动环境决定。已公开的[历史七组记录](../../results/PERFORMANCE.md)使用 NVIDIA NVFP4，本分支默认加载 MXFP4。
 
 以下为整套测试，一共 21 轮，每轮 300 条请求。脚本启动前检查指定 GPU 和端口，按阶段独占资源。每阶段使用独立的服务进程，运行一轮预热和两轮计时，释放服务后进入下一阶段。可先用 `stage.py prefix-triton --dry-run` 查看启动计划，该命令无需权重或 GPU。Triton 两种配置都会先进行数值校验，准备所需样例和原生扩展的方法见 [内核说明](../../kernels/README.md)。
 
@@ -67,7 +110,7 @@ curl -fL 'https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfilte
 python3 benchmarks/sharegpt/public_timings.py check
 ```
 
-## 审计与汇总
+## 历史七配置的审计与汇总
 
 `seq_summary.py` 校验请求、模型、GPU 服务配置、缓存隔离、调度条件和 NIXL 计数，并在两轮计时中按请求身份配对。下面两条命令分别生成六阶段累加结果，以及轮询、前缀路由与单独加入 Triton 的分支结果。两组汇总均使用同一份冻结输入，且排除预热轮。
 

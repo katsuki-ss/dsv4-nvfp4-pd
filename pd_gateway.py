@@ -197,6 +197,7 @@ class Gateway:
         protect_short_prefill: bool,
         prefill_prefix_aware: bool,
         routing_policy: str,
+        selective_lmcache: bool = False,
     ):
         if routing_policy not in ROUTING_POLICIES:
             raise ValueError(f"Unknown routing policy {routing_policy!r}")
@@ -220,6 +221,9 @@ class Gateway:
             shape["prefill"], routing_policy,
             prefix_aware=prefill_prefix_aware and len(shape["prefill"]) >= 2,
         )
+        if selective_lmcache and self.prefill.index is None:
+            raise ValueError("Selective LMCache needs a prefix index across Prefill replicas")
+        self.selective_lmcache = selective_lmcache
         self.pools = {
             "prefill": self.prefill,
             "decode": Pool(shape["decode"], routing_policy),
@@ -264,6 +268,7 @@ class Gateway:
             "protect_short_prefill": self.protect_short_prefill,
             "routing_policy": self.routing_policy,
             "prefill_prefix_aware": self.prefill.index is not None,
+            "selective_lmcache": self.selective_lmcache,
             "prefill_queued_long": self.prefill.queued_long,
             "prefill_long_replica": self.prefill.long_peer.port if self.prefill.long_peer else None,
             **{role: [asdict(peer) for peer in pool.peers] for role, pool in self.pools.items()},
@@ -414,6 +419,7 @@ class Gateway:
             input_tokens, ids, prefixes = None, None, ()
             if self.protect_short_prefill or self.prefill.index is not None:
                 input_tokens, ids = await self.input_shape(request.path, body)
+            hint = None
             if self.prefill.index is not None and ids and not any(
                 body.get(key) is not None for key in ("truncate_prompt_tokens", "prompt_embeds")
             ) and not body.get("skip_reading_prefix_cache"):
@@ -421,6 +427,8 @@ class Gateway:
                     ids, model=self.model, cache_salt=body.get("cache_salt"),
                     block_size=PREFILL_PREFIX_BLOCK_SIZE,
                 )
+                if self.selective_lmcache and len(ids) < PREFILL_PREFIX_BLOCK_SIZE:
+                    hint = 0
 
             async with self.prefill.reserve_input(
                 input_tokens, protect_short=self.protect_short_prefill, blocks=prefixes,
@@ -433,6 +441,13 @@ class Gateway:
                 prefill_body = prefill_request(body)
                 if prefixes:
                     prefill_body["return_token_ids"] = True
+                    if self.selective_lmcache:
+                        # The scheduler compares this cross-replica estimate to the
+                        # actual local APC hit, which may differ from our estimate.
+                        hint = max(self.prefill.index.estimate(prefixes, input_tokens, dispatched).values())
+                if hint is not None:
+                    prefill_body["kv_transfer_params"]["dsv4_prefix_tokens"] = hint
+                    headers["X-LMCache-Prefix-Tokens"] = str(hint)
                 async with self.http.post(
                     peer.url(request.path), json=prefill_body,
                     headers={"X-Request-Id": request_id},
@@ -488,11 +503,11 @@ def create_app(
     decode_ports: Sequence[int] = DECODE_PORTS,
     aggregate_ports: Sequence[int] = AGGREGATE_PORTS, model: str = MODEL,
     protect_short_prefill: bool = True, prefill_prefix_aware: bool = False,
-    routing_policy: str = "least_inflight",
+    routing_policy: str = "least_inflight", selective_lmcache: bool = False,
 ) -> web.Application:
     return Gateway(
         mode, prefill_ports, decode_ports, aggregate_ports, model,
-        protect_short_prefill, prefill_prefix_aware, routing_policy,
+        protect_short_prefill, prefill_prefix_aware, routing_policy, selective_lmcache,
     ).app()
 
 
@@ -502,13 +517,13 @@ async def running_gateway(
     decode_ports: Sequence[int] = DECODE_PORTS,
     aggregate_ports: Sequence[int] = AGGREGATE_PORTS, model: str = MODEL,
     protect_short_prefill: bool = True, prefill_prefix_aware: bool = False,
-    routing_policy: str = "least_inflight",
+    routing_policy: str = "least_inflight", selective_lmcache: bool = False,
 ) -> AsyncIterator[str]:
     runner = web.AppRunner(
         create_app(mode, prefill_ports=prefill_ports, decode_ports=decode_ports,
                    aggregate_ports=aggregate_ports, model=model,
                    protect_short_prefill=protect_short_prefill, prefill_prefix_aware=prefill_prefix_aware,
-                   routing_policy=routing_policy),
+                   routing_policy=routing_policy, selective_lmcache=selective_lmcache),
         access_log=None,
         shutdown_timeout=10,
         handler_cancellation=True,
@@ -533,6 +548,8 @@ def main() -> None:
     parser.add_argument("--decode-ports", nargs="+", type=int, default=DECODE_PORTS)
     parser.add_argument("--aggregate-ports", nargs="+", type=int, default=AGGREGATE_PORTS)
     parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--selective-lmcache", action="store_true",
+                        help="Attach cross-replica prefix estimates to Prefill requests")
     parser.add_argument(
         "--short-protection", action=argparse.BooleanOptionalAction, default=True,
         help="Allow one long Prefill at a time and route short inputs away from its worker.",
@@ -558,7 +575,7 @@ def main() -> None:
             args.mode, prefill_ports=args.prefill_ports, decode_ports=args.decode_ports,
             aggregate_ports=args.aggregate_ports, model=args.model,
             protect_short_prefill=args.short_protection, prefill_prefix_aware=args.prefill_prefix_aware,
-            routing_policy=args.routing_policy,
+            routing_policy=args.routing_policy, selective_lmcache=args.selective_lmcache,
         ),
         host="127.0.0.1", port=args.port, access_log=None, shutdown_timeout=10,
         handler_cancellation=True,

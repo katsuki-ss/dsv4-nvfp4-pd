@@ -14,10 +14,14 @@ CODE = Path(__file__).resolve().parent
 PROJECT = CODE.parents[1]
 sys.path.insert(0, str(PROJECT))
 import launch
+from eplb.frozen_layout import configure_decode, set_frozen_environment
 from seq_trace import TRACE_SHA
 
 STAGES = ["rr", "li", "prefix", "protected", "shared", "triton"]
 POLICIES = ["rr", "li", "prefix", "combined", "combined", "combined"]
+EP_STAGES = ("ep-triton", "ep-fixed-triton", "ep-fixed-triton-lmcache", "ep-fixed-triton-selective")
+MX_STAGES = ["rr", "li", "prefix", "prefix-triton", *EP_STAGES]
+ALL_STAGES = STAGES + ["prefix-triton", *EP_STAGES]
 PY = str(launch.PYTHON)
 QUALITY_SHA = "ce8085aaf9477a114608c33d47b8f60b8ab1e14bf44d0adff5a5fa9a95bcad1d"
 
@@ -37,11 +41,13 @@ def gpu(folder, tag):
 
 
 def build_stage(stage, base, gpus, directory, archived_quality=False):
-    selected = stage == "prefix-triton"
+    selected = stage == "prefix-triton" or stage in EP_STAGES
+    if stage in EP_STAGES and archived_quality:
+        raise ValueError("The archived quality protocol does not cover the EP stages")
     j = 2 if selected else STAGES.index(stage)
     policy = POLICIES[j]
-    shared = stage in ("shared", "triton")
-    plan = launch.build_plan(base, gpus, shared)
+    shared = stage in ("shared", "triton", "ep-fixed-triton-lmcache", "ep-fixed-triton-selective")
+    plan = launch.build_plan(base, gpus, shared, hybrid_kv=True)
     gateway = plan[-1]
     if j < 2:
         gateway.argv.remove("--prefill-prefix-aware")
@@ -54,14 +60,39 @@ def build_stage(stage, base, gpus, directory, archived_quality=False):
         from kernels import kernel_stage as kernel
     workers = [s for s in plan if s.gpus]
     for s in workers:
-        if "--no-disable-hybrid-kv-cache-manager" not in s.argv:
-            s.argv.append("--no-disable-hybrid-kv-cache-manager")
         if kernel and s.name.startswith("decode"):
             kernel.configure(s, directory)
     flags = dict(native_prefix=True, shared_cpu=shared, graph="FULL_DECODE_ONLY",
                  gateway_policy=policy, triton_decode=bool(kernel), hadamard=False,
                  replay_short_protection=j >= 3, service_short_protection="--short-protection" in gateway.argv)
+    if stage in EP_STAGES:
+        frozen = stage != "ep-triton"
+        flags.update(expert_parallel=True, eplb=frozen, fixed_eplb=frozen,
+                     num_redundant_experts=2 if frozen else 0)
+        if frozen:
+            layouts = configure_decode(plan, PROJECT / "eplb/layouts")
+            if len(layouts) != 2 or any(x["num_redundant_experts"] != 2 for x in layouts.values()):
+                raise ValueError("This experiment requires two 258-slot Decode layouts")
+            flags["layouts"] = layouts
+        else:
+            for worker in workers:
+                if worker.name.startswith("decode"):
+                    worker.argv.append("--enable-expert-parallel")
+        if stage == "ep-fixed-triton-selective":
+            launch.configure_selective_lmcache(plan)
+            flags["selective_lookup"] = True
     return plan, workers, gateway, kernel, flags
+
+
+def check_fixed_layouts(directory, layouts):
+    for name, layout in layouts.items():
+        log = (directory / (name + ".log")).read_text(errors="replace")
+        boot, marker, live = log.partition("Graph capturing finished")
+        receipts = [line for line in boot.splitlines() if "Frozen EPLB ready " in line]
+        if (not marker or len(receipts) != 2 or any(layout["sha256"] not in line for line in receipts)
+                or "Rearranged experts" in live
+                or any("Rearranged experts" in line and "(profile)" not in line for line in boot.splitlines())):
+            raise RuntimeError(f"Could not confirm fixed expert placement for {name}")
 
 
 def run_stage(stage, base, gpus, root, manifest, quality):
@@ -69,6 +100,9 @@ def run_stage(stage, base, gpus, root, manifest, quality):
     directory.mkdir(parents=True, exist_ok=False)
     plan, workers, gateway, kernel, flags = build_stage(stage, base, gpus, directory, quality is not None)
     shared, policy = flags["shared_cpu"], flags["gateway_policy"]
+    layouts = flags.get("layouts", {})
+    if layouts:
+        store(directory / "fixed-proof.json", layouts)
     launch.check_weights()
     ports = [s.port for s in plan] + [s.side_port for s in plan if s.side_port]
     launch.check_resources(gpus, ports + ([base + 10] if shared else []))
@@ -100,6 +134,8 @@ def run_stage(stage, base, gpus, root, manifest, quality):
             for group in batches:
                 for s in group:
                     env = launch.child_environment(s, scratch)
+                    if s.name in layouts:
+                        set_frozen_environment(env, layouts[s.name])
                     if kernel and s.name.startswith("decode"):
                         kernel.environment(s, directory, env)
                     with (directory / (s.name + ".log")).open("x") as log:
@@ -123,7 +159,8 @@ def run_stage(stage, base, gpus, root, manifest, quality):
                 stamp(f"{stage} {name} started")
                 run_client([PY, "-u", str(CODE/"seq_replay.py"), "--manifest", str(manifest),
                     "--arm", policy, "--base-port", str(base), "--output", str(directory/name),
-                    "--repeat", str(repeat)], name + ".log", 420)
+                    "--repeat", str(repeat),
+                    *(["--selective-lmcache"] if flags.get("selective_lookup") else [])], name + ".log", 420)
             if quality and stage in ("protected","shared","triton","prefix-triton"):
                 stamp(f"{stage} quality check")
                 run_client([PY, "-u", str(CODE/"aux_quality.py"), "capture", "--manifest", str(quality),
@@ -131,6 +168,7 @@ def run_stage(stage, base, gpus, root, manifest, quality):
                     "--arm", stage, "--output", str(directory/"quality")], "quality.log", 480)
             if kernel:
                 kernel.verify(workers, directory)
+            check_fixed_layouts(directory, layouts)
             (directory / "DONE").touch()
             stamp(f"{stage} receipts complete")
         finally:
@@ -155,7 +193,7 @@ def check_manifest(path, expected):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", choices=STAGES + ["prefix-triton"])
+    p.add_argument("stage", choices=ALL_STAGES)
     p.add_argument("--port", type=int, default=25320)
     p.add_argument("--gpus", type=gpu_ids, default="0,1,2,3,4,5,6,7")
     p.add_argument("--run-dir", type=Path)
