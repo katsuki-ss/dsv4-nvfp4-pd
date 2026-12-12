@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import AsyncIterator, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import logging
 import re
@@ -16,6 +16,7 @@ import aiohttp
 from aiohttp import web
 
 from prefix_index import PrefixIndex, fingerprint_blocks
+from prefill_eta import Prediction, PrefillETA
 
 LOGGER = logging.getLogger(__name__)
 REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
@@ -58,6 +59,7 @@ class Pool:
     def reserve(
         self, *, input_tokens: int | None = None, exclude: Peer | None = None,
         cached_tokens: dict[int, int] | None = None,
+        predictions: dict[int, Prediction] | None = None,
     ) -> Iterator[Peer]:
         count = len(self.peers)
         order = ((self.cursor + i) % count for i in range(count))
@@ -71,6 +73,10 @@ class Pool:
 
         if self.routing_policy == "round_robin":
             idx = eligible[0]
+        elif predictions:
+            idx = min(eligible, key=lambda i: (
+                predictions[self.peers[i].port].total_ms, inflight(i), pending(i),
+            ))
         elif cached_tokens and any(cached_tokens[self.peers[i].port] for i in eligible):
             cool = [i for i in eligible if pending(i) < PREFILL_HOT_INPUT_TOKENS]
             # A GPU's pending input competes with the uncached work this request adds.
@@ -95,12 +101,16 @@ class Pool:
 
 
 class PrefillPool(Pool):
-    def __init__(self, ports: Sequence[int], routing_policy: str, *, prefix_aware: bool):
+    def __init__(self, ports: Sequence[int], routing_policy: str, *, prefix_aware: bool,
+                 eta_prefill_budget: int = 0):
         super().__init__(ports, routing_policy)
         self.long_slot = asyncio.Lock()
         self.long_peer: Peer | None = None
         self.queued_long = 0
         self.index = PrefixIndex(ports, PREFILL_PREFIX_BLOCK_SIZE) if prefix_aware else None
+        if eta_prefill_budget and (not prefix_aware or len(ports) < 2 or routing_policy != "least_inflight"):
+            raise ValueError("ETA routing requires two or more prefix-aware Prefill replicas and least_inflight")
+        self.eta = PrefillETA(ports, eta_prefill_budget) if eta_prefill_budget else None
         self.engine_ids: dict[int, str] = {}
 
     def remember(self, port: int, engine_id: str, blocks: tuple[bytes, ...]) -> None:
@@ -114,18 +124,26 @@ class PrefillPool(Pool):
     @contextmanager
     def reserve_prefill(
         self, input_tokens: int | None, blocks: tuple[bytes, ...], exclude: Peer | None = None,
-    ) -> Iterator[tuple[Peer, int]]:
-        estimates = self.index.estimate(blocks, input_tokens, perf_counter()) if self.index and blocks else {}
-        with self.reserve(input_tokens=input_tokens, exclude=exclude, cached_tokens=estimates) as peer:
-            yield peer, estimates.get(peer.port, 0)
+    ) -> Iterator[tuple[Peer, int, Prediction | None]]:
+        now = perf_counter()
+        estimates = self.index.estimate(blocks, input_tokens, now) if self.index and blocks else {}
+        predictions = {}
+        if self.eta and input_tokens:
+            predictions = {p.port: self.eta.predict(p.port, input_tokens, estimates.get(p.port, 0), now)
+                           for p in self.peers if p is not exclude}
+        with self.reserve(input_tokens=input_tokens, exclude=exclude, cached_tokens=estimates,
+                          predictions=predictions) as peer:
+            prediction = predictions.get(peer.port)
+            with self.eta.track(prediction, now) if prediction else nullcontext():
+                yield peer, estimates.get(peer.port, 0), prediction
 
     @asynccontextmanager
     async def reserve_input(
         self, input_tokens: int | None, *, protect_short: bool, blocks: tuple[bytes, ...],
-    ) -> AsyncIterator[tuple[Peer, float, int]]:
+    ) -> AsyncIterator[tuple[Peer, float, int, Prediction | None]]:
         if not protect_short or input_tokens is None or input_tokens < LONG_PREFILL_TOKENS:
-            with self.reserve_prefill(input_tokens, blocks, self.long_peer) as (peer, hit):
-                yield peer, 0.0, hit
+            with self.reserve_prefill(input_tokens, blocks, self.long_peer) as (peer, hit, prediction):
+                yield peer, 0.0, hit, prediction
             return
 
         enqueued = perf_counter()
@@ -136,10 +154,10 @@ class PrefillPool(Pool):
         finally:
             self.queued_long -= 1
         try:
-            with self.reserve_prefill(input_tokens, blocks) as (peer, hit):
+            with self.reserve_prefill(input_tokens, blocks) as (peer, hit, prediction):
                 self.long_peer = peer
                 try:
-                    yield peer, (perf_counter() - enqueued) * 1000, hit
+                    yield peer, (perf_counter() - enqueued) * 1000, hit, prediction
                 finally:
                     self.long_peer = None
         finally:
@@ -198,9 +216,17 @@ class Gateway:
         prefill_prefix_aware: bool,
         routing_policy: str,
         selective_lmcache: bool = False,
+        eta_prefill_budget: int = 0,
+        decode_routing_policy: str | None = None,
     ):
         if routing_policy not in ROUTING_POLICIES:
             raise ValueError(f"Unknown routing policy {routing_policy!r}")
+        if decode_routing_policy is None:
+            decode_routing_policy = routing_policy
+        elif decode_routing_policy not in ROUTING_POLICIES:
+            raise ValueError(f"Unknown Decode routing policy {decode_routing_policy!r}")
+        elif mode != "pd":
+            raise ValueError("An independent Decode routing policy requires P/D mode")
         if routing_policy == "round_robin" and prefill_prefix_aware:
             raise ValueError("Prefill prefix affinity requires least_inflight")
         if mode not in ("pd", "aggregate"):
@@ -220,13 +246,14 @@ class Gateway:
         self.prefill = PrefillPool(
             shape["prefill"], routing_policy,
             prefix_aware=prefill_prefix_aware and len(shape["prefill"]) >= 2,
+            eta_prefill_budget=eta_prefill_budget,
         )
         if selective_lmcache and self.prefill.index is None:
             raise ValueError("Selective LMCache needs a prefix index across Prefill replicas")
         self.selective_lmcache = selective_lmcache
         self.pools = {
             "prefill": self.prefill,
-            "decode": Pool(shape["decode"], routing_policy),
+            "decode": Pool(shape["decode"], decode_routing_policy),
             "aggregate": Pool(shape["aggregate"], routing_policy),
         }
         self.protect_short_prefill = (
@@ -267,8 +294,11 @@ class Gateway:
             "requests": self.requests,
             "protect_short_prefill": self.protect_short_prefill,
             "routing_policy": self.routing_policy,
+            "decode_route": self.pools["decode"].routing_policy,
             "prefill_prefix_aware": self.prefill.index is not None,
             "selective_lmcache": self.selective_lmcache,
+            "eta_prefill_budget": self.prefill.eta.budget if self.prefill.eta else 0,
+            "eta_samples": self.prefill.eta.samples if self.prefill.eta else 0,
             "prefill_queued_long": self.prefill.queued_long,
             "prefill_long_replica": self.prefill.long_peer.port if self.prefill.long_peer else None,
             **{role: [asdict(peer) for peer in pool.peers] for role, pool in self.pools.items()},
@@ -359,6 +389,7 @@ class Gateway:
         with pool.reserve() as peer:
             dispatched = perf_counter()
             request_id = headers["X-Request-Id"]
+            headers["X-Decode-Policy"] = pool.routing_policy
             headers["X-Decode-Inflight-At-Dispatch"] = str(peer.inflight - 1)
             headers["X-Decode-Idle-Alternatives"] = str(sum(p is not peer and p.inflight == 0 for p in pool.peers))
             async with self.http.post(
@@ -432,8 +463,11 @@ class Gateway:
 
             async with self.prefill.reserve_input(
                 input_tokens, protect_short=self.protect_short_prefill, blocks=prefixes,
-            ) as (peer, queue_ms, estimated):
+            ) as (peer, queue_ms, estimated, prediction):
                 dispatched = perf_counter()
+                if prediction:
+                    headers["X-Prefill-Eta-Ms"] = f"{prediction.total_ms:.3f}"
+                    headers["X-Prefill-Eta-Wait-Ms"] = f"{prediction.wait_ms:.3f}"
                 headers["X-Prefill-Inflight-At-Dispatch"] = str(peer.inflight - 1)
                 headers["X-Prefill-Idle-Alternatives"] = str(sum(
                     p is not peer and p.inflight == 0 for p in self.prefill.peers
@@ -465,9 +499,10 @@ class Gateway:
                     return error_response(
                         502, "Prefill returned no usable KV transfer descriptor", request_id,
                     )
+                prefill_ms = 1000 * (perf_counter() - dispatched)
                 headers.update({
                     "X-Prefill-Replica": str(peer.port),
-                    "X-Prefill-Ms": f"{1000 * (perf_counter() - dispatched):.3f}",
+                    "X-Prefill-Ms": f"{prefill_ms:.3f}",
                     "X-KV-Blocks": str(blocks),
                 })
                 if self.protect_short_prefill:
@@ -476,6 +511,8 @@ class Gateway:
                 usage = reply.get("usage") or {}
                 details = usage.get("prompt_tokens_details") or {}
                 actual = details.get("cached_tokens")
+                if prediction:
+                    self.prefill.eta.observe(prediction, input_tokens, actual, prefill_ms)
                 if type(actual) is int and actual >= 0:
                     headers["X-Prefill-Cached-Tokens"] = str(actual)
                 if self.prefill.index is not None:
@@ -504,10 +541,13 @@ def create_app(
     aggregate_ports: Sequence[int] = AGGREGATE_PORTS, model: str = MODEL,
     protect_short_prefill: bool = True, prefill_prefix_aware: bool = False,
     routing_policy: str = "least_inflight", selective_lmcache: bool = False,
+    eta_prefill_budget: int = 0,
+    decode_routing_policy: str | None = None,
 ) -> web.Application:
     return Gateway(
         mode, prefill_ports, decode_ports, aggregate_ports, model,
-        protect_short_prefill, prefill_prefix_aware, routing_policy, selective_lmcache,
+        protect_short_prefill, prefill_prefix_aware, routing_policy, selective_lmcache, eta_prefill_budget,
+        decode_routing_policy=decode_routing_policy,
     ).app()
 
 
@@ -518,12 +558,15 @@ async def running_gateway(
     aggregate_ports: Sequence[int] = AGGREGATE_PORTS, model: str = MODEL,
     protect_short_prefill: bool = True, prefill_prefix_aware: bool = False,
     routing_policy: str = "least_inflight", selective_lmcache: bool = False,
+    eta_prefill_budget: int = 0,
+    decode_routing_policy: str | None = None,
 ) -> AsyncIterator[str]:
     runner = web.AppRunner(
         create_app(mode, prefill_ports=prefill_ports, decode_ports=decode_ports,
                    aggregate_ports=aggregate_ports, model=model,
                    protect_short_prefill=protect_short_prefill, prefill_prefix_aware=prefill_prefix_aware,
-                   routing_policy=routing_policy, selective_lmcache=selective_lmcache),
+                   routing_policy=routing_policy, selective_lmcache=selective_lmcache,
+                   eta_prefill_budget=eta_prefill_budget, decode_routing_policy=decode_routing_policy),
         access_log=None,
         shutdown_timeout=10,
         handler_cancellation=True,
@@ -548,6 +591,8 @@ def main() -> None:
     parser.add_argument("--decode-ports", nargs="+", type=int, default=DECODE_PORTS)
     parser.add_argument("--aggregate-ports", nargs="+", type=int, default=AGGREGATE_PORTS)
     parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--eta-prefill-budget", type=int, default=0, choices=(0, 512, 768, 1024, 2048),
+                        help="Predict Prefill completion using this worker token budget (0 disables ETA)")
     parser.add_argument("--selective-lmcache", action="store_true",
                         help="Attach cross-replica prefix estimates to Prefill requests")
     parser.add_argument(
@@ -560,9 +605,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--routing-policy", choices=ROUTING_POLICIES, default="least_inflight",
-        help="Route both pools by their queue counts, or use pure rotation with short protection disabled.",
+        help="Default for both pools. Round robin disables short protection.",
     )
+    parser.add_argument("--decode-routing-policy", choices=ROUTING_POLICIES,
+                        help="Override only the Decode pool in P/D mode (default: follow --routing-policy)")
     args = parser.parse_args()
+    if args.decode_routing_policy is not None and args.mode != "pd":
+        parser.error("--decode-routing-policy requires --mode pd")
     if args.routing_policy == "round_robin" and args.prefill_prefix_aware:
         parser.error("--prefill-prefix-aware requires --routing-policy least_inflight")
     if args.port in (
@@ -576,6 +625,8 @@ def main() -> None:
             aggregate_ports=args.aggregate_ports, model=args.model,
             protect_short_prefill=args.short_protection, prefill_prefix_aware=args.prefill_prefix_aware,
             routing_policy=args.routing_policy, selective_lmcache=args.selective_lmcache,
+            eta_prefill_budget=args.eta_prefill_budget,
+            decode_routing_policy=args.decode_routing_policy,
         ),
         host="127.0.0.1", port=args.port, access_log=None, shutdown_timeout=10,
         handler_cancellation=True,

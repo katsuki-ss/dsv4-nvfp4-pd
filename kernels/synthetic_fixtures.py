@@ -1,9 +1,11 @@
-"""Generate six deterministic CPU-only sparse attention fixtures with no model or corpus data."""
+"""Generate deterministic CPU-only sparse attention fixtures with no model or corpus data."""
 from pathlib import Path
 
 import torch
 
 from opt_reference import reference
+
+DEFAULT_BATCHES = (1, 4)
 
 
 def add_cache(case, key, slots_per_page, pages, rng):
@@ -26,11 +28,15 @@ def add_cache(case, key, slots_per_page, pages, rng):
 
 
 def masked_slots(width, lengths):
+    if not ((lengths >= 0) & (lengths <= width)).all():
+        raise ValueError("Invalid synthetic sparse attention lengths")
     slots = torch.arange(width, dtype=torch.int32).expand(len(lengths), -1).clone()
     return torch.where(slots < lengths[:, None], slots, -1)
 
 
 def make_case(batch, ratio):
+    if type(batch) is not int or not 1 <= batch <= 32:
+        raise ValueError("Expected a batch size between 1 and 32")
     rng = torch.Generator().manual_seed(1219 + batch * 128 + ratio)
     case = dict(batch=batch, ratio=ratio, local_heads=32, padded_heads=64, softmax_scale=512 ** -0.5,
                 tag="synthetic", layer={1: 0, 4: 2, 128: 3}[ratio], mapper=None)
@@ -50,7 +56,9 @@ def make_case(batch, ratio):
         case["extra_topk_length"] = None
     elif ratio == 128:
         add_cache(case, "extra_k_cache", 2, 8 * batch, rng)
-        lengths = torch.arange(12, 12 - batch, -1, dtype=torch.int32)
+        # Each row owns 16 compressed slots. Cycle through 12..1 so larger
+        # batches never acquire negative lengths or spill into the next row.
+        lengths = 12 - torch.arange(batch, dtype=torch.int32) % 12
         slots = masked_slots(128, lengths)
         ids = torch.where(slots >= 0, slots + torch.arange(batch, dtype=torch.int32)[:, None] * 16, -1)
         case["extra_indices_in_kvcache"] = case["extra_indices_in_kvcache_original"] = ids[:, None]
@@ -77,9 +85,9 @@ def make_case(batch, ratio):
     return case
 
 
-def write_cases(directory: Path):
+def write_cases(directory: Path, batches=DEFAULT_BATCHES):
     paths = []
-    for batch in (1, 4):
+    for batch in batches:
         for ratio in (1, 4, 128):
             path = directory / f"synthetic-b{batch}-c{ratio}.pt"
             torch.save(make_case(batch, ratio), path)

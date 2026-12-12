@@ -18,9 +18,32 @@ except ModuleNotFoundError as exc:
     raise ImportError(f"Build the Triton dispatch extensions first: {sys.executable} {Path(__file__).with_name('build.py')}") from exc
 
 
+MAX_DECODE_BATCH = 32
+
+
+def check_dispatch(module):
+    if getattr(module, "MAX_DECODE_BATCH", None) != MAX_DECODE_BATCH:
+        from pathlib import Path
+        import sys
+        raise ImportError(f"Stale {module.__name__} extension. Rebuild both dispatchers: "
+                          f"{sys.executable} {Path(__file__).with_name('build.py')}")
+
+
+check_dispatch(opt_dispatch)
+
+
 def workspace(q, batch, splits):
     return (torch.empty((batch,splits,32,512),device=q.device,dtype=torch.float32),
             torch.empty((batch,splits,32,2),device=q.device,dtype=torch.float32))
+
+
+def eager_workspace(scratch, key, q, batch, splits):
+    buffers = scratch.get(key)
+    if buffers is None or buffers[0].shape[0] < batch:
+        # Round up on growth, then reuse the allocation on this device and stream.
+        capacity = triton.next_power_of_2(batch)
+        buffers = scratch[key] = workspace(q, capacity, splits)
+    return buffers
 
 
 def verify_pointers(kernel, count):
@@ -46,6 +69,8 @@ class Launcher:
 
     def __call__(self,q,k,ids,lens,sink,scale,out,ek=None,eids=None,elens=None):
         batch=q.shape[0]
+        if not 1 <= batch <= MAX_DECODE_BATCH:
+            raise ValueError(f"Unsupported Decode batch: {batch}")
         device=q.device.index
         stream=_cuda_getCurrentRawStream(device)
         extra=ek is not None
@@ -56,11 +81,8 @@ class Launcher:
         if torch.cuda.is_current_stream_capturing():
             partial,stats=workspace(q,batch,splits)
         else:
-            buffers=self.scratch.get(ptr_key)
-            if buffers is None:
-                # All supported batches (1..4) and splits (4..5) fit this single allocation.
-                buffers=self.scratch[ptr_key]=workspace(q,4,5)
-            partial,stats=buffers
+            # SWA and C128 share one eager allocation sized for both split counts.
+            partial,stats=eager_workspace(self.scratch,ptr_key,q,batch,5)
         pconst=(q.stride(0),ids.stride(0),k.shape[1],k.stride(0),extra,eids.stride(0),
                 ek.shape[1],ek.stride(0),splits,scale,32)
         mconst=(splits,triton.next_power_of_2(splits),out.stride(0))

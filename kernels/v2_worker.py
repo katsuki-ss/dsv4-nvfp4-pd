@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 from opt_worker import OptWorker
 from opt_attention import supported_cache,supported_indices,supported_lengths
-from v2_runtime import C4Launcher
+from v2_runtime import C4Launcher, MAX_DECODE_BATCH
 
 
 class FusedWorker(OptWorker):
@@ -33,7 +33,7 @@ class FusedWorker(OptWorker):
             req=swa_metadata.token_to_req_indices
             table=attn_metadata.block_table
             valid=swa_metadata.is_valid_token
-            if (1<=n<=4 and n==swa_metadata.num_decodes and layer.n_local_heads==32
+            if (1<=n<=MAX_DECODE_BATCH and n==swa_metadata.num_decodes and layer.n_local_heads==32
                     and layer.padded_heads==64 and q.shape[1:]==(64,512) and output.shape==q.shape
                     and q.dtype==output.dtype==torch.bfloat16 and q.stride()[1:]==(512,1)
                     and output.stride()[1:]==(512,1) and layer.attn_sink.dtype==torch.float32

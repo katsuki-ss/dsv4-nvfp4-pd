@@ -95,10 +95,13 @@ def check_fixed_layouts(directory, layouts):
             raise RuntimeError(f"Could not confirm fixed expert placement for {name}")
 
 
-def run_stage(stage, base, gpus, root, manifest, quality):
+def run_stage(stage, base, gpus, root, manifest, quality, *, experiment=None):
     directory = root / stage
     directory.mkdir(parents=True, exist_ok=False)
-    plan, workers, gateway, kernel, flags = build_stage(stage, base, gpus, directory, quality is not None)
+    if experiment is None:
+        plan, workers, gateway, kernel, flags = build_stage(stage, base, gpus, directory, quality is not None)
+    else:
+        plan, workers, gateway, kernel, flags = experiment.build(base, gpus, directory)
     shared, policy = flags["shared_cpu"], flags["gateway_policy"]
     layouts = flags.get("layouts", {})
     if layouts:
@@ -134,6 +137,8 @@ def run_stage(stage, base, gpus, root, manifest, quality):
             for group in batches:
                 for s in group:
                     env = launch.child_environment(s, scratch)
+                    if experiment is not None:
+                        experiment.environment(s, env)
                     if s.name in layouts:
                         set_frozen_environment(env, layouts[s.name])
                     if kernel and s.name.startswith("decode"):
@@ -160,6 +165,7 @@ def run_stage(stage, base, gpus, root, manifest, quality):
                 run_client([PY, "-u", str(CODE/"seq_replay.py"), "--manifest", str(manifest),
                     "--arm", policy, "--base-port", str(base), "--output", str(directory/name),
                     "--repeat", str(repeat),
+                    *flags.get("replay_args", []),
                     *(["--selective-lmcache"] if flags.get("selective_lookup") else [])], name + ".log", 420)
             if quality and stage in ("protected","shared","triton","prefix-triton"):
                 stamp(f"{stage} quality check")
@@ -169,6 +175,8 @@ def run_stage(stage, base, gpus, root, manifest, quality):
             if kernel:
                 kernel.verify(workers, directory)
             check_fixed_layouts(directory, layouts)
+            if experiment is not None:
+                experiment.verify(directory)
             (directory / "DONE").touch()
             stamp(f"{stage} receipts complete")
         finally:

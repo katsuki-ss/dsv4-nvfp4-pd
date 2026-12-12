@@ -1,7 +1,7 @@
 """C4-only split-KV with access to layer-local top-k and the current request table."""
 import torch
 from torch._C import _cuda_getCurrentRawStream
-from opt_runtime import verify_pointers,workspace
+from opt_runtime import MAX_DECODE_BATCH,check_dispatch,eager_workspace,verify_pointers,workspace
 from v2_attention import _c4,_merge_active
 try:
     import v2_dispatch
@@ -12,6 +12,9 @@ except ModuleNotFoundError as exc:
     import sys
     raise ImportError(f"Build the Triton dispatch extensions first: {sys.executable} {Path(__file__).with_name('build.py')}") from exc
 
+check_dispatch(v2_dispatch)
+
+
 class C4Launcher:
     def __init__(self):
         self.scratch={}
@@ -19,16 +22,15 @@ class C4Launcher:
 
     def __call__(self,q,k,ids,lens,sink,scale,out,ek,local,req,table,valid):
         batch=q.shape[0]
+        if not 1 <= batch <= MAX_DECODE_BATCH:
+            raise ValueError(f"Unsupported Decode batch: {batch}")
         device=q.device.index
         stream=_cuda_getCurrentRawStream(device)
         if torch.cuda.is_current_stream_capturing():
             partial,stats=workspace(q,batch,20)
         else:
             ptr=(device,stream)
-            buffers=self.scratch.get(ptr)
-            if buffers is None:
-                buffers=self.scratch[ptr]=workspace(q,4,20)
-            partial,stats=buffers
+            partial,stats=eager_workspace(self.scratch,ptr,q,batch,20)
         pc=(q.stride(0),ids.stride(0),k.shape[1],k.stride(0),
             local.stride(0),table.stride(0),ek.stride(0),scale,32)
         mc=(20,32,out.stride(0))

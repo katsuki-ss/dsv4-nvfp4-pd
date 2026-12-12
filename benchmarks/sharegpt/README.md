@@ -1,6 +1,8 @@
 # ShareGPT V3 性能回放
 
-[MXFP4 主实验](../../results/MXFP4.md)使用同一批混合请求逐步比较八个阶段。另有[十轮会话和强制换副本对照](MULTITURN.md)。复算已发布的 10,200 条记录只需 Python 3.9+ 标准库，无需下载语料或模型。
+本仓库首页的 **8 req/s 五阶段与 EP 对照**使用[独立测试入口](TTFT_TESTS.md)。参见[逐步结果](../../results/SHORT_TTFT.md)和[脱敏记录](../../results/short-ttft-8rps/README.md)。两组实验都使用下面的 300 条冻结清单，8 req/s 回放会将计划到达偏移乘 0.75。
+
+[早期 6 req/s MXFP4 实验](../../results/MXFP4.md)使用同一批混合请求逐步比较八个阶段。另有[十轮会话和强制换副本对照](MULTITURN.md)。复算已发布的 10,200 条记录只需 Python 3.9+ 标准库，无需下载语料或模型。
 
 ```bash
 python3 benchmarks/sharegpt/verify_mxfp4_results.py
@@ -37,6 +39,8 @@ curl -fL 'https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfilte
 ```
 
 ## 回放 MXFP4 八个阶段
+
+以下命令仅用于 6 req/s 历史对照。
 
 可先用 `python3 tools/test_mxfp4_stages.py` 在 CPU 上核对八组计划与无效参数处理。下方第一条命令只查看⑧的启动计划，无需权重或 GPU。第二条命令会依次启动八组服务，共 24 轮，每组先预热一轮再计时两轮。请使用空闲 GPU 和端口。将 `--mxfp4` 替换为 `--stages ep-fixed-triton ep-fixed-triton-selective` 可只测⑥和⑧。
 

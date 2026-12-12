@@ -18,6 +18,23 @@ from seq_trace import PROTOCOL, TRACE_SHA
 PROJECT = Path(__file__).resolve().parents[2]
 HELPERS = Path(__file__).resolve().parent
 MODEL = "deepseek-v4-flash-mxfp4"
+SCHEDULE_8_SHA = "410e60b4518de32247f6bd1ab4fc506cf6ef67a05c2a3542bce101947fddba5c"
+
+
+def replay_schedule(bank, rate):
+    """Scale only the planned arrivals of the checksum-verified 6 req/s trace."""
+    rows = bank["rows"]
+    if bank["protocol"] != PROTOCOL or len(rows) != 300 or bank["rate"] != 6:
+        raise RuntimeError("Unexpected workload protocol, size or rate")
+    if rate not in (6, 8):
+        raise ValueError("Expected 6 or 8 requests per second")
+    if rate == 8:
+        rows = [dict(row, offset_s=row["offset_s"] * 0.75) for row in rows]
+    offsets = json.dumps([r["offset_s"] for r in rows], separators=(",", ":"), allow_nan=False)
+    schedule = sha256(offsets.encode()).hexdigest()
+    if rate == 8 and schedule != SCHEDULE_8_SHA:
+        raise ValueError(f"Unexpected 8 req/s schedule SHA-256: {schedule}")
+    return rows, schedule
 
 
 async def extra_metrics(http, ports):
@@ -82,14 +99,19 @@ async def run(args):
     if digest != TRACE_SHA:
         raise ValueError(f"Unexpected frozen ShareGPT archive SHA-256: {digest}")
     bank = json.loads(gzip.decompress(archive))
-    rows, rate = bank["rows"], bank["rate"]
-    if bank["protocol"] != PROTOCOL or len(rows) != 300 or rate != 6:
-        raise RuntimeError("Unexpected workload protocol, size or rate")
+    rate = getattr(args, "rate", 6)
+    rows, schedule = replay_schedule(bank, rate)
     target = args.output / f"repeat-{args.repeat}.json.gz"
     if target.exists():
         raise FileExistsError(f"Receipt already exists: {target}")
     workers = tuple(args.base_port + i for i in (1, 2, 3, 4))
     policy, prefix, protect = bench.POLICIES[args.arm]
+    decode_policy = getattr(args, "decode_routing_policy", None)
+    if decode_policy is None:
+        decode_policy = policy
+    eta_budget = getattr(args, "eta_prefill_budget", 0)
+    if eta_budget and not prefix:
+        raise ValueError("ETA needs a prefix-aware replay arm")
     trace = aiohttp.TraceConfig()
     trace.on_request_headers_sent.append(mark_body_sent)
     capture = bench.make_capture(Stream)
@@ -102,10 +124,16 @@ async def run(args):
                 raise RuntimeError(f"Unexpected model on port {p}")
         async with running_gateway("pd", port=0, prefill_ports=workers[:2], decode_ports=workers[2:],
                                    aggregate_ports=(), model=args.model, routing_policy=policy,
+                                   decode_routing_policy=decode_policy,
                                    prefill_prefix_aware=prefix, protect_short_prefill=protect,
-                                   selective_lmcache=args.selective_lmcache) as url:
+                                   selective_lmcache=args.selective_lmcache,
+                                   eta_prefill_budget=eta_budget) as url:
             health = await bench.get_json(http, url + "/health")
             cfg, before = await bench.drain(http, url, workers)
+            if cfg["eta_prefill_budget"] != eta_budget:
+                raise RuntimeError(f"Unexpected Prefill budget: {cfg}")
+            if cfg["decode_route"] != decode_policy:
+                raise RuntimeError(f"Unexpected Decode policy: {cfg}")
             if not health["healthy"] or cfg["selective_lmcache"] != args.selective_lmcache or (
                     cfg["routing_policy"], cfg["prefill_prefix_aware"],
                     cfg["protect_short_prefill"]) != (policy, prefix, protect):
@@ -123,6 +151,9 @@ async def run(args):
                 await asyncio.sleep(1)
                 after = await bench.metrics(http, workers)
             extra_after = await extra_metrics(http, workers)
+    for row in captured:
+        if not row["error"] and row["route"].get("x-decode-policy") != decode_policy:
+            row["error"] = "Missing or unexpected Decode policy on response"
     record_session_routes(captured, rows)
     lag = [(r["actual_offset_s"] - r["offset_s"]) * 1000 for r in captured if r["actual_offset_s"] is not None]
     counters = {p: {key: v.get(key, 0) - before[p].get(key, 0) for key in bench.TRANSFER} for p, v in after.items()}
@@ -130,8 +161,10 @@ async def run(args):
                       all(counters[str(p)][k] == 0 for k in bench.TRANSFER[1:]) for p in workers[2:])
     valid = len(lag) == len(rows) and min(lag) >= -5 and max(lag) <= 250
     source_paths = [Path(__file__), args.project/"pd_gateway.py", args.project/"prefix_index.py",
+                    args.project/"prefill_eta.py",
                     args.probe_dir/"probe.py", args.source_dir/"replay_bench.py"]
     block = dict(protocol=PROTOCOL, model=args.model, arm=args.arm, policy=policy, repeat=args.repeat,
+                 source_rate=bank["rate"], schedule_sha256=schedule,
                  seed=args.repeat, phase="warmup" if args.repeat == 0 else "measured", rate=rate, count=len(rows),
                  started_utc=started, epoch=epoch, manifest_sha256=digest, salt=salt, slo_ms=bank["slo_ms"],
                  lag_samples=len(lag), lag_max_ms=max(lag, default=None), valid_generator=valid,
@@ -148,11 +181,17 @@ async def run(args):
         raise RuntimeError(f"Failed run integrity: {target}")
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", required=True, type=Path)
     p.add_argument("--arm", choices=("rr", "li", "prefix", "combined"), required=True)
+    p.add_argument("--rate", choices=(6, 8), type=int, default=6,
+                   help="Replay the original schedule at 6 req/s or compress its arrival offsets for 8 req/s")
+    p.add_argument("--decode-routing-policy", choices=("round_robin", "least_inflight"),
+                   help="Override the Decode pool policy without changing Prefill (default: follow --arm)")
     p.add_argument("--selective-lmcache", action="store_true")
+    p.add_argument("--eta-prefill-budget", type=int, choices=(0, 512, 768, 1024, 2048), default=0,
+                   help="Enable ETA routing with the matching Prefill budget (0 for the original router)")
     p.add_argument("--repeat", choices=(0, 1, 2), type=int, required=True)
     p.add_argument("--base-port", type=int, required=True)
     p.add_argument("--output", type=Path, required=True)
@@ -160,4 +199,8 @@ if __name__ == "__main__":
     p.add_argument("--project", type=Path, default=PROJECT)
     p.add_argument("--probe-dir", type=Path, default=HELPERS)
     p.add_argument("--source-dir", type=Path, default=HELPERS)
-    asyncio.run(run(p.parse_args()))
+    return p.parse_args(argv)
+
+
+if __name__ == "__main__":
+    asyncio.run(run(parse_args()))

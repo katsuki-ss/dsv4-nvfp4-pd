@@ -20,6 +20,9 @@ ROOT = Path(__file__).resolve().parent
 VLLM = Path(os.environ.get("DSV4_VLLM_ROOT", ROOT.parent / "vllm")).expanduser().resolve()
 WEIGHTS = Path(os.environ.get("DSV4_MXFP4_WEIGHTS", ROOT.parent / "models/DeepSeek-V4-Flash")).expanduser().absolute()
 MODEL = "deepseek-v4-flash-mxfp4"
+PREFILL_BUDGETS = (512, 768, 1024, 2048)
+DECODE_MAX_NUM_SEQS = (4, 8, 16, 32)
+DECODE_CAPTURE_SIZES = (1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32)
 SITE = Path(os.environ.get("DSV4_EXTRA_SITE", ROOT / "deps/site")).expanduser().resolve()
 _venv_python = VLLM / ".venv/bin/python"
 PYTHON = Path(os.environ.get("DSV4_PYTHON", _venv_python if _venv_python.is_file() else sys.executable)).expanduser().absolute()
@@ -89,6 +92,40 @@ def build_plan(base, gpus, lmcache, *, hybrid_kv=False):
         "--prefill-prefix-aware", "--short-protection", "--routing-policy", "least_inflight"],
         "", base, "/health"))
     return plan
+
+
+def configure_prefill(plan, budget, eta):
+    """Set the Prefill batch budget and optionally use it to estimate completion times."""
+    if type(budget) is not int or budget not in PREFILL_BUDGETS:
+        raise ValueError(f"--prefill-budget must be one of {PREFILL_BUDGETS}")
+    gateway = plan[-1].argv
+    prefills = [s for s in plan if s.name.startswith("prefill")]
+    if eta and (len(prefills) != 2 or "--prefill-prefix-aware" not in gateway
+                or gateway[gateway.index("--routing-policy") + 1] != "least_inflight"):
+        raise ValueError("--eta-prefill requires two prefix-aware Prefill replicas and least_inflight routing")
+    for service in prefills:
+        service.argv[service.argv.index("--max-num-batched-tokens") + 1] = str(budget)
+    if "--eta-prefill-budget" in gateway:
+        i = gateway.index("--eta-prefill-budget")
+        del gateway[i:i + 2]
+    if eta:
+        gateway.extend(["--eta-prefill-budget", str(budget)])
+
+
+def configure_decode_seqs(plan, max_num_seqs):
+    """Keep the CUDA Graph capture sizes aligned with each Decode replica's sequence limit."""
+    if type(max_num_seqs) is not int or max_num_seqs not in DECODE_MAX_NUM_SEQS:
+        raise ValueError(f"--decode-max-num-seqs must be one of {DECODE_MAX_NUM_SEQS}")
+    sizes = [n for n in DECODE_CAPTURE_SIZES if n <= max_num_seqs]
+    for service in plan:
+        if not service.name.startswith("decode"):
+            continue
+        argv = service.argv
+        argv[argv.index("--max-num-seqs") + 1] = str(max_num_seqs)
+        i = argv.index("--compilation-config") + 1
+        graph = json.loads(argv[i])
+        graph.update(cudagraph_capture_sizes=sizes, max_cudagraph_capture_size=max_num_seqs)
+        argv[i] = json.dumps(graph)
 
 
 def configure_selective_lmcache(plan):
@@ -248,6 +285,12 @@ def main():
     parser.add_argument("--routing-policy", choices=("least_inflight", "round_robin"), default="least_inflight")
     parser.add_argument("--prefill-prefix-aware", action=argparse.BooleanOptionalAction, default=None,
                         help="Default on for least_inflight and off for round_robin")
+    parser.add_argument("--prefill-budget", type=int, choices=PREFILL_BUDGETS, default=512,
+                        help="Tokens per scheduling step on each Prefill replica (default: 512). Decode stays at 512.")
+    parser.add_argument("--decode-max-num-seqs", type=int, choices=DECODE_MAX_NUM_SEQS, default=4,
+                        help="Concurrent sequences per Decode replica (default: 4). Adjusts CUDA Graph sizes too.")
+    parser.add_argument("--eta-prefill", action="store_true",
+                        help="Choose the Prefill replica with the earliest estimated completion time")
     parser.add_argument("--short-protection", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     n = 4 if args.smoke else 8
@@ -273,11 +316,13 @@ def main():
         gateway.argv.remove("--prefill-prefix-aware")
     if not args.short_protection:
         gateway.argv[gateway.argv.index("--short-protection")] = "--no-short-protection"
-    if args.selective_lmcache:
-        try:
+    try:
+        configure_prefill(plan, args.prefill_budget, args.eta_prefill)
+        configure_decode_seqs(plan, args.decode_max_num_seqs)
+        if args.selective_lmcache:
             configure_selective_lmcache(plan)
-        except ValueError as exc:
-            parser.error(str(exc))
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.dry_run:
         if args.triton_decode:
             for service in plan:

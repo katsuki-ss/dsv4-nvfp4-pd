@@ -3,8 +3,7 @@ import json
 from pathlib import Path
 import sys
 import torch
-from opt_bench import error,timing
-from opt_reference import errors as fp_errors,reference as fp_reference
+from opt_bench import error,fp64_error,timing
 from v2_runtime import C4Launcher
 from vllm.models.deepseek_v4.common.ops.cache_utils import compute_global_topk_indices_and_lens as map_slots
 from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache,get_mla_metadata
@@ -24,6 +23,8 @@ def run(path):
     for i,pg in enumerate(pages):compact[source==pg]=i
     table=compact.cuda()
     b=len(local)
+    if b != q.shape[0] or b != f['batch']:
+        raise ValueError("C4 mapper, query and fixture batch sizes must match")
     result=torch.empty_like(q); alt=torch.empty_like(q)
     launch=C4Launcher();scale=f['softmax_scale']
     def mapped():
@@ -43,7 +44,7 @@ def run(path):
     row=dict(file=path.name,batch=b,locations=f['contexts'],compressed_valid=ln.cpu().tolist(),
              gpu_page_stride=ek.stride(0),native_vs_capture=error(ref,f['out'].cuda()),
              candidate_vs_native=error(candidate(),ref))
-    row['candidate_vs_fp64']=fp_errors(alt[:,:,:32].cpu(),fp_reference(f))
+    row['candidate_vs_fp64']=fp64_error(alt,f)
     row['timing']=timing((native,candidate))
     graph=torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):candidate()

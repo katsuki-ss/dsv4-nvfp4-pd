@@ -12,7 +12,24 @@ python launch.py --triton-decode --dry-run
 python launch.py --triton-decode --gpus 0,1,2,3,4,5,6,7
 ```
 
-第三条命令使用八张空闲卡。若需启动四卡 1P+1D，追加 `--smoke`，并只指定四张空闲卡。启动器将 `SequenceWorker` 接入 Decode 副本。此实现针对 SM90、TP=2、32 个本地注意力头、最大上下文 4,096 与 Decode batch 1–4；worker 根据权重布局、张量步幅等检查选择执行路径，其他形状沿用原生 FlashMLA。构建产物按当前 CPython ABI 生成，更换 Python 环境后应重新构建。
+第三条命令使用八张空闲卡。若需启动四卡 1P+1D，追加 `--smoke`，并只指定四张空闲卡。启动器仅为 Decode 副本启用 `SequenceWorker`。此实现面向 SM90、TP=2、32 个本地注意力头、最大上下文 4,096，支持 Decode batch 1–32。worker 检查张量形状、布局和步幅，未覆盖的输入交给原生 FlashMLA。升级旧版本或更换 Python 环境后，请用 `python kernels/build.py` 重新编译两个 C 扩展。运行时会拒绝加载批大小上限不匹配的旧扩展。
+
+## 调整 Decode 并发
+
+`--decode-max-num-seqs` 分别设置每个 Decode 实例允许同时调度的最大序列数。默认 4。Prefill 保持原来的序列上限，Decode 每步 token 预算仍为 512。要预览 16 并发的计划，可以运行以下命令。
+
+```bash
+python launch.py --triton-decode --decode-max-num-seqs 16 --dry-run
+```
+
+| 每个 Decode 实例的序列上限 | CUDA Graph 捕获的批大小 | 两个双卡副本应记录的组合数 |
+| ---: | --- | ---: |
+| 4 | 1、2、3、4 | 688 |
+| 8 | 1 到 8 | 1,376 |
+| 16 | 1 到 8、12、16 | 1,720 |
+| 32 | 1 到 8、12、16、24、32 | 2,064 |
+
+内核接受 1 到 32 的整数批大小。上表只列 CUDA Graph 预捕获的尺寸。vLLM 可以对实际批次做填充，例如将 9 条序列填充到 12，再复用对应图。Eager 模式按设备和 CUDA 流复用工作区，容量不足时向上取整到下一个 2 的幂。图捕获期间按图的批大小分配，不共享 Eager 缓冲区。
 
 ## 单卡数值校验
 
@@ -23,7 +40,11 @@ mkdir -p runs/kernel-check
 CUDA_VISIBLE_DEVICES=0 python kernels/check_kernel.py --output runs/kernel-check/synthetic.json
 ```
 
-程序覆盖 batch 1 与 4、滑动窗口、C4 与 C128 路径，共六组。检查项包括重新映射页、空输入、哨兵索引、CUDA Graph 对动态输入的响应；具体项目依层类型而定。输出包含逐项误差与候选实现对 CPU FP64 参考的误差。该检查不衡量网关吞吐。
+默认覆盖 batch 1 与 4、滑动窗口、C4 与 C128 路径，共六组。下面的命令覆盖所有 32 个批大小，共 96 组。检查包括原生 FlashMLA、CPU FP64 参考结果、图重放时更换数据和部分路径上的空索引或页表变化。该检查仅验证算子数值。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python kernels/check_kernel.py --batches $(seq 1 32) --output runs/kernel-check/batch1-32.json
+```
 
 要复验历史张量，请持有原本地实验归档时通过 `--fixtures /path/to/fixtures.zip` 传入文件，或设置 `DSV4_KERNEL_FIXTURES`。该归档包含六组模型执行中采集的 Q、KV 缓存与参考输出。历史夹具归档 SHA-256 为 `f0bc690df0113e9c688bac4d9ff80f1a90d1428c6c2fd8e5e95fd75b82e540a4`。公开版本用合成张量替代。归档文件名需保留其 `-c4.pt` 等原始后缀，保证选择对应的检查器。
 
@@ -38,8 +59,14 @@ CUDA_VISIBLE_DEVICES=0 python kernels/check_kernel.py --output runs/kernel-check
 | `opt_reference.py`、`synthetic_fixtures.py`、`check_kernel.py` | CPU FP64 参考、合成样本生成和单卡校验 |
 | `opt_bench.py`、`v2_bench.py`、`check_hits.py` | 可选 GPU event 微基准及捕获记录汇总 |
 
-服务启动后可在本次运行目录找到 `decode*-kernel-hits/`。对两套 TP=2 的 Decode 实例，可执行 `python kernels/check_hits.py <decode1-kernel-hits目录> <decode2-kernel-hits目录> --output <报告.json>`。在 batch 1–4、43 层下，完整捕获覆盖为 2 个副本 × 2 个 rank × 4 种 batch × 43 层 = 688 份组合。四卡验收只需传入一个 Decode 目录，对应 344 份组合。报告中的 `native_fallbacks` 是捕获阶段的回退次数，真实请求的 TPOT 与 goodput 由网关回放单独测量。
+服务启动后，捕获记录位于运行目录的 `decode*-kernel-hits/`。以下示例检查两个 Decode 实例并发上限为 16 时的完整记录。在四卡模式下只传一个 Decode 实例的目录。
 
+```bash
+python kernels/check_hits.py "$RUN/decode1-kernel-hits" "$RUN/decode2-kernel-hits" \
+  --batches 1 2 3 4 5 6 7 8 12 16 --output "$RUN/kernel-capture.json"
+```
+
+每个批大小应覆盖每个 rank 上相同的 43 层。核验器检查缺失、重复、未知后端和原生回退。省略 `--batches` 时，核验器根据第一份记录中的最大批大小推断捕获计划。显式传入计划可以检查最大批大小是否丢失。捕获组合数记录图覆盖范围，实际运行时的批大小分布与吞吐需要单独测量。
 
 ## 实现来源
 

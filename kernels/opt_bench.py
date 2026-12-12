@@ -46,6 +46,13 @@ def error(output, reference):
                 rel_l2=rel,cosine=cosine,max_abs=diff.max().item(),outside_tolerance=over)
 
 
+def fp64_error(output, data):
+    observed = output[:, :, :32].cpu()
+    expected = cpu_reference(data)
+    # Apply the same acceptance gate as FlashMLA and keep full FP64 diagnostics.
+    return {**error(observed, expected), **cpu_errors(observed, expected)}
+
+
 def quantile(arr,p):
     vals=sorted(arr)
     return vals[math.ceil(p*len(vals))-1]
@@ -102,7 +109,7 @@ def fixture(path, add_edge):
     contract_error=error(candidate(),reference)
     row={'file':path.name, 'ratio':data['ratio'],'batch':q.shape[0],
          'native_vs_capture':replay_error,'candidate_vs_native':contract_error}
-    row['candidate_vs_fp64']=cpu_errors(altout[:,:,:32].cpu(),cpu_reference(data))
+    row['candidate_vs_fp64']=fp64_error(altout,data)
     row['timing']=timing((native,candidate))
     # A single captured graph must follow new token contents, selected slots and
     # per-request lengths, rather than reusing capture-time query/indices values.

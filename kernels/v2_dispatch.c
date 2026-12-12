@@ -5,6 +5,8 @@
 #include <cuda.h>
 #include <stdint.h>
 
+#define MAX_DECODE_BATCH 32
+
 typedef struct {
     CUfunction partial;
     CUfunction merge;
@@ -48,7 +50,7 @@ static PyObject *launch(PyObject *self, PyObject *const *args, Py_ssize_t argc) 
     long batch=PyLong_AsLong(args[1]);
     CUstream stream=(CUstream)(uintptr_t)PyLong_AsUnsignedLongLong(args[2]);
     if (PyErr_Occurred()) return NULL;
-    if (batch < 1 || batch > 4) {
+    if (batch < 1 || batch > MAX_DECODE_BATCH) {
         PyErr_SetString(PyExc_ValueError, "unsupported batch"); return NULL;
     }
     CUdeviceptr ptrs[13];
@@ -85,5 +87,11 @@ static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"v2_dispatch",NULL,-1,me
 PyMODINIT_FUNC PyInit_v2_dispatch(void) {
     ptr_name=PyUnicode_InternFromString("data_ptr");
     if (!ptr_name) return NULL;
-    return PyModule_Create(&module);
+    PyObject *m = PyModule_Create(&module);
+    if (!m) return NULL;
+    if (PyModule_AddIntConstant(m, "MAX_DECODE_BATCH", MAX_DECODE_BATCH) < 0) {
+        Py_DECREF(m);
+        return NULL;
+    }
+    return m;
 }

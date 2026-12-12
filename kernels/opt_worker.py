@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 from vllm.v1.worker.gpu_worker import Worker
 from opt_attention import supported_cache, supported_indices, supported_lengths
-from opt_runtime import Launcher
+from opt_runtime import Launcher, MAX_DECODE_BATCH
 
 
 class OptWorker(Worker):
@@ -31,7 +31,7 @@ class OptWorker(Worker):
             if extra and attn_metadata is not None:
                 eids, elens = attn_metadata.c128a_global_decode_topk_indices, attn_metadata.c128a_decode_topk_lens
             if (ratio in (1, 128) and swa_only == (ratio == 1)
-                    and n in (1, 2, 3, 4) and n == swa_metadata.num_decodes
+                    and 1 <= n <= MAX_DECODE_BATCH and n == swa_metadata.num_decodes
                     and layer.n_local_heads == 32 and layer.padded_heads == 64
                     and q.shape[1:] == (64, 512) and output.shape == q.shape
                     and q.stride()[1:] == (512, 1) and output.stride()[1:] == (512, 1)
